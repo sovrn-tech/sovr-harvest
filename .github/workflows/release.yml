@@ -97,14 +97,26 @@ jobs:
             --bundle SHA256SUMS.sigstore.json \
             --certificate-oidc-issuer https://token.actions.githubusercontent.com \
             --certificate-identity "https://github.com/$GITHUB_WORKFLOW_REF"
-      # Make the release if it does not exist. Then add the files to it.
+      # Make a draft release. Add the files to the draft. Then publish it.
+      # The repository has immutable releases. GitHub does not let you add
+      # files to a release after it is published.
+      # A retry uses the draft that an earlier run made. It replaces the
+      # files of that draft. It does not change a release that is published.
       # A tag with "-" (for example v1.2.0-rc1) gives a prerelease.
       - name: Publish the release
         run: |
           flags=()
           [[ "$GITHUB_REF_NAME" == *-* ]] && flags+=(--prerelease)
-          gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1 \
-            || gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes "${flags[@]}"
+          state=$(gh release list --limit 100 --json tagName,isDraft \
+            --jq '.[] | select(.tagName == env.GITHUB_REF_NAME) | .isDraft')
+          if [[ "$state" == "false" ]]; then
+            echo "The release $GITHUB_REF_NAME is already published. No change made."
+            exit 0
+          fi
+          if [[ "$state" != "true" ]]; then
+            gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes "${flags[@]}"
+          fi
           gh release upload "$GITHUB_REF_NAME" --clobber dist/*
+          gh release edit "$GITHUB_REF_NAME" --draft=false
         env:
           GH_TOKEN: ${{ github.token }}

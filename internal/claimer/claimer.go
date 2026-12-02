@@ -21,6 +21,7 @@ import (
 	"log/slog"
 	stdmath "math"
 	"math/rand/v2"
+	"runtime/debug"
 	"time"
 
 	"cosmossdk.io/math"
@@ -64,6 +65,12 @@ const (
 	// A claim uses approximately 150k gas. The claimer does not trust the node.
 	// A very large value would overflow the gas limit and fee arithmetic.
 	maxSimGas = 5_000_000
+
+	// timeoutHeightBlocks is the number of blocks after the snapshot height
+	// that a signed tx stays valid. The node reports the height. Thus, this
+	// value bounds how long a node can hold a tx, but it cannot stop a node
+	// that lies about the height.
+	timeoutHeightBlocks = 50
 
 	// If the confirmation of a claim tx times out, the next polls look for the
 	// tx again. Each lookup has the time limit lateCheckTimeout. The polls stop
@@ -206,7 +213,17 @@ func (c *Claimer) Poll(ctx context.Context, mode Mode) error {
 	return nil
 }
 
-func (c *Claimer) pollOne(ctx context.Context, v config.Validator, mode Mode) error {
+func (c *Claimer) pollOne(ctx context.Context, v config.Validator, mode Mode) (err error) {
+	// Last-resort guard. A panic for one validator must not stop the process,
+	// and must not stop the polls for the other validators.
+	defer func() {
+		if r := recover(); r != nil {
+			c.m.Errors.WithLabelValues(v.OperatorAddress, "panic").Inc()
+			c.log.Error("recovered from a panic in poll", "validator", v.OperatorAddress,
+				"panic", r, "stack", string(debug.Stack()))
+			err = fmt.Errorf("panic: %v", r)
+		}
+	}()
 	val := v.OperatorAddress
 	valoper, err := sdk.ValAddressFromBech32(val)
 	if err != nil {
@@ -225,7 +242,9 @@ func (c *Claimer) pollOne(ctx context.Context, v config.Validator, mode Mode) er
 	// Only a restake uses the withdraw address. A fault in this query must
 	// not stop the claims. Snapshot thus keeps that error in the snapshot,
 	// and only the restake fails.
-	snap, err := c.chain.Snapshot(ctx, valoper, c.cfg.Denom, v.Grantee(), v.Restake)
+	// Always get the withdraw address. A claim sends the rewards to it. Thus,
+	// the operator must see a change. The query error does not stop a claim.
+	snap, err := c.chain.Snapshot(ctx, valoper, c.cfg.Denom, v.Grantee(), true)
 	if err != nil {
 		c.m.Errors.WithLabelValues(val, "query").Inc()
 		return errors.Join(lateErr, err)
@@ -304,6 +323,16 @@ func (c *Claimer) observe(v config.Validator, s *chain.Snapshot) {
 	c.m.ValidatorBonded.WithLabelValues(val).Set(metrics.Bool(s.Bonded))
 	c.m.ValidatorJailed.WithLabelValues(val).Set(metrics.Bool(s.Jailed))
 	c.m.ValidatorTokens.WithLabelValues(val).Set(metrics.Float(s.Tokens))
+	// The query sets the withdraw address only on success. If it fails, keep
+	// the last known value.
+	if s.WithdrawAddress != nil {
+		c.m.WithdrawAddressMatchesOperator.WithLabelValues(val).Set(metrics.Bool(s.WithdrawAddress.Equals(s.Operator.Address)))
+	} else if !v.Restake {
+		// A restake reports this error on its own. A claim continues, but the
+		// operator must know that the check did not run.
+		c.log.Warn("withdraw address query failed; the claimer keeps the last known value",
+			"validator", val, "err", s.WithdrawAddressErr)
+	}
 	from := s.Signer()
 	c.m.AccountBalance.WithLabelValues(val, from.Address.String(), "signer").Set(metrics.Float(from.Balance))
 	if s.Grantee != nil {
@@ -606,6 +635,9 @@ func (c *Claimer) send(ctx context.Context, a *action, v config.Validator, s *ch
 	}
 
 	tx := chain.Tx{Msgs: wrap(msgs), Memo: c.cfg.Memo}
+	if s.Height > 0 {
+		tx.TimeoutHeight = uint64(s.Height) + timeoutHeightBlocks
+	}
 	gasUsed, err := c.chain.Simulate(ctx, tx, simPub, from.Sequence)
 	if err != nil {
 		return fail("simulate", err)

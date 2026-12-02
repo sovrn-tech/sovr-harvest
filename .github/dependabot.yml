@@ -5,7 +5,21 @@ updates:
     schedule:
       interval: weekly
       day: monday
+    # Wait before a version update. A security update is not delayed.
+    cooldown:
+      default-days: 7
     groups:
       github-actions:
+        patterns:
+          - "*"
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    groups:
+      go-modules:
         patterns:
           - "*"

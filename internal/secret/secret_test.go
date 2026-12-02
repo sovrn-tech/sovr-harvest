@@ -39,6 +39,45 @@ func TestFileFetchRejectsLoosePermissions(t *testing.T) {
 	}
 }
 
+func TestFileFetchRejectsNonRegular(t *testing.T) {
+	f := File{Path: t.TempDir()}
+	if _, err := f.Fetch(context.Background(), "file://validator1"); err == nil {
+		t.Fatal("expected error for a directory")
+	}
+}
+
+func TestFileFetchRejectsWrongOwner(t *testing.T) {
+	if os.Getuid() != 0 {
+		t.Skip("need root to change the file owner")
+	}
+	p := writeSecrets(t, `validator1 = "word1 word2"`+"\n", 0o600)
+	if err := os.Chown(p, 1, 1); err != nil {
+		t.Skipf("cannot change the owner: %v", err)
+	}
+	f := File{Path: p}
+	if _, err := f.Fetch(context.Background(), "file://validator1"); err == nil {
+		t.Fatal("expected error for the wrong owner")
+	}
+}
+
+func TestCheckUID(t *testing.T) {
+	for _, tc := range []struct {
+		owner, current int
+		wantErr        bool
+	}{
+		{1000, 1000, false},
+		{0, 1000, false},
+		{1, 1000, true},
+		{0, 0, false},
+		{1, 0, true}, // root must also reject a foreign owner
+	} {
+		err := checkUID(tc.owner, tc.current, "p")
+		if (err != nil) != tc.wantErr {
+			t.Errorf("checkUID(%d, %d): err = %v, wantErr %v", tc.owner, tc.current, err, tc.wantErr)
+		}
+	}
+}
+
 func TestFileFetchMissingKey(t *testing.T) {
 	p := writeSecrets(t, `validator1 = "word1 word2"`+"\n", 0o600)
 	f := File{Path: p}

@@ -61,6 +61,14 @@ groups:
         expr: sovr_harvest_authz_grant_expiry_timestamp_seconds - time() < 14 * 86400
         annotations:
           summary: authz grant for {{ $labels.msg_type }} is missing or expires within 14 days
+      - alert: SovrHarvestWithdrawAddressChanged
+        # The rewards go to an account that is not the operator account. A
+        # restake stops. A claim still sends the rewards to that address. The
+        # gauge is 0 at startup and until the first successful query.
+        expr: sovr_harvest_withdraw_address_matches_operator == 0
+        for: 1h
+        annotations:
+          summary: "{{ $labels.validator }}: rewards go to a withdraw address that is not the operator account"
       - alert: SovrValidatorNotBonded
         expr: sovr_harvest_validator_bonded == 0 or sovr_harvest_validator_jailed == 1
         for: 10m

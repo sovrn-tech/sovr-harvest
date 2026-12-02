@@ -16,7 +16,7 @@ const ns = "sovr_harvest"
 // Then the first failure after a restart is not visible.
 var (
 	ClaimResults = []string{"success", "failed", "below_threshold", "fee_too_high", "insufficient_balance", "no_grant", "dry_run"}
-	ErrorStages  = []string{"query", "grant", "withdraw_address", "simulate", "secret", "sign", "broadcast", "confirm"}
+	ErrorStages  = []string{"query", "grant", "withdraw_address", "simulate", "secret", "sign", "broadcast", "confirm", "panic"}
 	// RestakeResults has the claim results, and the results that only a
 	// restake has.
 	RestakeResults = append(append([]string{}, ClaimResults...), "withdraw_address_mismatch", "validator_not_bonded", "grant_limit")
@@ -35,9 +35,12 @@ type Metrics struct {
 	ValidatorBonded    *prometheus.GaugeVec // validator
 	ValidatorJailed    *prometheus.GaugeVec // validator
 	ValidatorTokens    *prometheus.GaugeVec // validator
-	AccountBalance     *prometheus.GaugeVec // validator, address, role
-	NextClaim          *prometheus.GaugeVec // validator
-	GrantExpiry        *prometheus.GaugeVec // validator, msg_type
+	// WithdrawAddressMatchesOperator is 1 if the operator withdraw address is
+	// the operator account. The claimer sets it when the query succeeds.
+	WithdrawAddressMatchesOperator *prometheus.GaugeVec // validator
+	AccountBalance                 *prometheus.GaugeVec // validator, address, role
+	NextClaim                      *prometheus.GaugeVec // validator
+	GrantExpiry                    *prometheus.GaugeVec // validator, msg_type
 
 	Claimed       *prometheus.CounterVec // validator, source
 	FeesPaid      *prometheus.CounterVec // validator
@@ -86,6 +89,8 @@ func New(version, chainID string) *Metrics {
 			Help: "1 if the validator is jailed."}, v),
 		ValidatorTokens: prometheus.NewGaugeVec(prometheus.GaugeOpts{Namespace: ns, Name: "validator_tokens_usovr",
 			Help: "Total tokens bonded to the validator."}, v),
+		WithdrawAddressMatchesOperator: prometheus.NewGaugeVec(prometheus.GaugeOpts{Namespace: ns, Name: "withdraw_address_matches_operator",
+			Help: "1 if the withdraw address of the operator is the operator account, 0 if it is not. The claimer sets it when the withdraw address query succeeds. A restake stops on 0. A claim still sends the rewards to that address."}, v),
 		AccountBalance: prometheus.NewGaugeVec(prometheus.GaugeOpts{Namespace: ns, Name: "account_balance_usovr",
 			Help: "Spendable balance by role: signer (signs and pays the claim fees) or operator (shown when an authz grantee signs)."}, []string{"validator", "address", "role"}),
 		NextClaim: prometheus.NewGaugeVec(prometheus.GaugeOpts{Namespace: ns, Name: "next_claim_timestamp_seconds",
@@ -129,7 +134,7 @@ func New(version, chainID string) *Metrics {
 		LastPollOK: prometheus.NewGauge(prometheus.GaugeOpts{Namespace: ns, Name: "last_successful_poll_timestamp_seconds",
 			Help: "Time of the last poll cycle with no errors."}),
 		Errors: prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: ns, Name: "errors_total",
-			Help: "Errors by stage: query, grant, simulate, secret, sign, broadcast, confirm."}, []string{"validator", "stage"}),
+			Help: "Errors by stage: query, grant, withdraw_address, simulate, secret, sign, broadcast, confirm, panic."}, []string{"validator", "stage"}),
 		SecretFetch: prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: ns, Name: "secret_fetch_total",
 			Help: "1Password secret fetches by result (ok, error)."}, []string{"result"}),
 		SecretTime: prometheus.NewHistogram(prometheus.HistogramOpts{Namespace: ns, Name: "secret_fetch_duration_seconds",
@@ -139,7 +144,7 @@ func New(version, chainID string) *Metrics {
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 		m.BuildInfo, m.ChainHeight, m.PendingRewards, m.ClaimableRewards, m.MinClaim, m.OutstandingRewards, m.ValidatorBonded,
-		m.ValidatorJailed, m.ValidatorTokens, m.AccountBalance, m.NextClaim, m.GrantExpiry, m.Claimed, m.FeesPaid,
+		m.ValidatorJailed, m.ValidatorTokens, m.WithdrawAddressMatchesOperator, m.AccountBalance, m.NextClaim, m.GrantExpiry, m.Claimed, m.FeesPaid,
 		m.ClaimAttempts, m.ClaimFailures, m.LastClaim, m.LastClaimGas, m.Restakeable, m.MinRestake, m.RestakeInterval, m.Restaked,
 		m.RestakeFeesPaid, m.RestakeAttempts, m.RestakeFailures, m.LastRestake, m.NextRestake, m.Polls, m.LastPoll, m.LastPollOK, m.Errors,
 		m.SecretFetch, m.SecretTime,
@@ -165,6 +170,8 @@ func (m *Metrics) InitValidator(val string, sources []string) {
 	}
 	m.FeesPaid.WithLabelValues(val)
 	m.ClaimFailures.WithLabelValues(val).Set(0)
+	// 0 until a withdraw address query succeeds. The alert has a delay.
+	m.WithdrawAddressMatchesOperator.WithLabelValues(val).Set(0)
 }
 
 // InitRestake makes the restake counter series of val, with the value zero.
@@ -178,8 +185,13 @@ func (m *Metrics) InitRestake(val string) {
 }
 
 // Float converts an integer amount to float64 for a gauge. The amounts are
-// much less than 2^53. Thus, in practice, the conversion is exact.
+// much less than 2^53. Thus, in practice, the conversion is exact. A nil Int
+// is 0. The node can leave an amount field out, and a nil Int panics in
+// BigInt.
 func Float(i math.Int) float64 {
+	if i.IsNil() {
+		return 0
+	}
 	f, _ := new(big.Float).SetInt(i.BigInt()).Float64()
 	return f
 }

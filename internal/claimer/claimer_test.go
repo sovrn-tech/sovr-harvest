@@ -41,8 +41,9 @@ type fakeChain struct {
 	simPub    cryptotypes.PubKey
 	simErr    error
 	signErr   error
-	txErr     error // WaitTx finds no tx
-	txFailed  bool  // WaitTx finds the tx, which failed
+	txErr     error  // WaitTx finds no tx
+	txFailed  bool   // WaitTx finds the tx, which failed
+	panicMsg  string // Snapshot panics with this message
 	waits     int
 	calls     []string
 	// withdrawQueries records, for each snapshot, if the claimer asked for
@@ -51,6 +52,9 @@ type fakeChain struct {
 }
 
 func (f *fakeChain) Snapshot(_ context.Context, _ sdk.ValAddress, _ string, _ sdk.AccAddress, withdraw bool) (*chain.Snapshot, error) {
+	if f.panicMsg != "" {
+		panic(f.panicMsg)
+	}
 	f.calls = append(f.calls, "snapshot")
 	f.withdrawQueries = append(f.withdrawQueries, withdraw)
 	s := f.snap
@@ -1053,7 +1057,7 @@ func TestRestakeLateConfirmation(t *testing.T) {
 // TestWithdrawAddressOnlyForRestake checks that the claimer asks for the
 // withdraw address only for a validator with restake. Without restake, a
 // fault in this query must not stop the claims.
-func TestWithdrawAddressOnlyForRestake(t *testing.T) {
+func TestWithdrawAddressQueriedAlways(t *testing.T) {
 	f := newFixture(t)
 	f.noRewards()
 	if err := f.cl.Poll(context.Background(), ModeScheduled); err != nil {
@@ -1063,8 +1067,29 @@ func TestWithdrawAddressOnlyForRestake(t *testing.T) {
 	if err := f.cl.Poll(context.Background(), ModeScheduled); err != nil {
 		t.Fatal(err)
 	}
-	if got := f.chain.withdrawQueries; len(got) != 2 || got[0] || !got[1] {
-		t.Fatalf("withdraw address queries = %v, want [false true]", got)
+	if got := f.chain.withdrawQueries; len(got) != 2 || !got[0] || !got[1] {
+		t.Fatalf("withdraw address queries = %v, want [true true]", got)
+	}
+}
+
+// TestWithdrawAddressGauge checks the gauge for a matching and a different
+// withdraw address.
+func TestWithdrawAddressGauge(t *testing.T) {
+	f := newFixture(t)
+	if err := f.cl.Poll(context.Background(), ModeScheduled); err != nil {
+		t.Fatal(err)
+	}
+	val := f.cl.cfg.Validators[0].OperatorAddress
+	if got := testutil.ToFloat64(f.m.WithdrawAddressMatchesOperator.WithLabelValues(val)); got != 1 {
+		t.Fatalf("withdraw_address_matches_operator = %v, want 1", got)
+	}
+	f.chain.snap.WithdrawAddress = sdk.AccAddress(secp256k1.GenPrivKey().PubKey().Address())
+	f.now = f.now.Add(time.Hour)
+	if err := f.cl.Poll(context.Background(), ModeScheduled); err != nil {
+		t.Fatal(err)
+	}
+	if got := testutil.ToFloat64(f.m.WithdrawAddressMatchesOperator.WithLabelValues(val)); got != 0 {
+		t.Fatalf("withdraw_address_matches_operator = %v, want 0", got)
 	}
 }
 
@@ -1163,5 +1188,35 @@ func TestRestakeOffHasNoRestakeSeries(t *testing.T) {
 	}
 	if f.chain.broadcast != 0 {
 		t.Fatal("sent a tx without restake")
+	}
+}
+
+// TestPollRecoversFromPanic checks that a panic in one poll does not stop the
+// process, and that the panic is visible in the metrics.
+func TestPollRecoversFromPanic(t *testing.T) {
+	f := newFixture(t)
+	f.chain.panicMsg = "boom"
+	if err := f.cl.Poll(context.Background(), ModeScheduled); err == nil {
+		t.Fatal("Poll = nil, want an error from the panic")
+	}
+	val := f.cl.cfg.Validators[0].OperatorAddress
+	if got := testutil.ToFloat64(f.m.Errors.WithLabelValues(val, "panic")); got != 1 {
+		t.Fatalf("errors{stage=panic} = %v, want 1", got)
+	}
+	if f.chain.signed != 0 || f.chain.broadcast != 0 {
+		t.Fatal("a panic poll signed or broadcast a tx")
+	}
+}
+
+// TestClaimSetsTimeoutHeight checks that the claimer bounds how long a signed
+// tx stays valid after the snapshot height.
+func TestClaimSetsTimeoutHeight(t *testing.T) {
+	f := newFixture(t)
+	if err := f.cl.Poll(context.Background(), ModeScheduled); err != nil {
+		t.Fatal(err)
+	}
+	want := uint64(f.chain.snap.Height) + timeoutHeightBlocks
+	if f.chain.lastTx.TimeoutHeight != want {
+		t.Fatalf("timeout height = %d, want %d", f.chain.lastTx.TimeoutHeight, want)
 	}
 }

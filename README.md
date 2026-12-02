@@ -138,8 +138,10 @@ other txs, for example unjail or grant renewal.
   source file.
 - The process calls `mlockall`, which keeps memory out of swap. It also
   clears `PR_SET_DUMPABLE`, which stops core dumps and ptrace from the same
-  user. If `mlockall` fails, the process does not start. To start without
-  these protections, use `-no-harden`.
+  user. If `mlockall` fails, the process does not start. `mlockall` fails
+  without a sufficient `RLIMIT_MEMLOCK` (for example `ulimit -l unlimited`)
+  or the `CAP_IPC_LOCK` capability. To start without these protections, use
+  `-no-harden`. Then key material can go into swap.
 - Limits: Go strings are immutable. The 1Password SDK and go-bip39 take or
   return strings. Thus, the claimer cannot write zeros over some copies of
   the mnemonic. The key derivation in the SDK also keeps two values in memory
@@ -406,16 +408,25 @@ docker run -d --name sovr-harvest \
 ```
 
 `--ulimit memlock=-1` is necessary for `mlockall`. If you cannot set it, add
-`run -no-harden -config /etc/sovr-harvest/config.toml` after the image name.
-But then key material can go into swap. To run a different command, give it
-after the image name, for example
+`-no-harden` (or `--cap-add IPC_LOCK`). But then key material can go into
+swap. To run a different command, give it after the image name, for example
 `sovr-harvest:<version> once -dry-run -config /etc/sovr-harvest/config.toml`.
+
+The container listens on `0.0.0.0:9657`, because `127.0.0.1` is not
+available from outside the container. Publish the port to the host loopback
+only, as in the example (`-p 127.0.0.1:9657:9657`). If you must publish it
+more widely, put the port on a private network or behind a reverse proxy. Do
+not put it on the internet.
 
 ## Metrics
 
 The claimer serves the metrics on `listen_address` (default
 `127.0.0.1:9657`) at `/metrics`. It also serves `/healthz` for liveness
-checks. `/healthz` returns 503 if no poll finished in two times
+checks. The endpoint has no authentication and no TLS. The metrics show the
+validator and account addresses and the balances, which are public on chain,
+and the Go runtime details. If `listen_address` is not loopback, the claimer
+logs a warning at start. Keep the port on a private network or behind a
+reverse proxy. Do not put it on the internet. `/healthz` returns 503 if no poll finished in two times
 (`poll_interval` + the maximum duration of a poll). This means that the loop
 is stuck. All amounts are in usovr.
 
@@ -427,6 +438,7 @@ is stuck. All amounts are in usovr.
 | `sovr_harvest_validator_outstanding_usovr` | validator | All undistributed rewards for the validator |
 | `sovr_harvest_validator_bonded` / `_jailed` | validator | Validator status |
 | `sovr_harvest_validator_tokens_usovr` | validator | Total bonded tokens |
+| `sovr_harvest_withdraw_address_matches_operator` | validator | 1 if the operator withdraw address is the operator account, 0 if not. The claimer sets it when the query succeeds. A restake stops on 0. A claim still sends the rewards to that address |
 | `sovr_harvest_account_balance_usovr` | validator, address, role | `signer` pays the fees. The signer is the grantee, or the operator if there is no grantee. With a grantee, the metric also shows `operator` |
 | `sovr_harvest_authz_grant_expiry_timestamp_seconds` | validator, msg_type | Grant expiry. `+Inf` means no expiry. `0` means no grant |
 | `sovr_harvest_claimed_usovr_total` | validator, source | Rewards that this process claimed, from tx events |
@@ -447,7 +459,7 @@ is stuck. All amounts are in usovr.
 | `sovr_harvest_next_restake_timestamp_seconds` | validator | Earliest time for the next restake |
 | `sovr_harvest_polls_total` | result | Poll cycles |
 | `sovr_harvest_last_poll_timestamp_seconds`, `_last_successful_poll_timestamp_seconds` | | Poll liveness. A poll is successful if it returns no error. If a claim continues to fail, `claim_consecutive_failures` shows it, not these metrics |
-| `sovr_harvest_errors_total` | validator, stage | `query`, `grant`, `withdraw_address`, `simulate`, `secret`, `sign`, `broadcast`, `confirm`. `withdraw_address` is a restake for which the withdraw address is not the operator account |
+| `sovr_harvest_errors_total` | validator, stage | `query`, `grant`, `withdraw_address`, `simulate`, `secret`, `sign`, `broadcast`, `confirm`, `panic`. `withdraw_address` is a restake for which the withdraw address is not the operator account. `panic` is a recovered panic in one poll |
 | `sovr_harvest_secret_fetch_total` | result | 1Password secret fetches |
 | `sovr_harvest_secret_fetch_duration_seconds` | | 1Password latency |
 | `sovr_harvest_chain_height` | | Latest block height that the claimer saw |
@@ -495,6 +507,20 @@ Before each commit, run the full checks:
 ```sh
 nix flake check        # Go tests, NixOS module check, and alert rule tests
 ```
+
+### Go module updates
+
+A change to `go.mod` or `go.sum` also changes the `vendorHash` in
+`nix/package.nix`. Dependabot changes `go.mod` and `go.sum`, but it does not
+run Nix. Thus, run this script on the branch before the merge:
+
+```sh
+scripts/update-vendor-hash.sh
+```
+
+The script writes the correct `vendorHash`. Then run `nix flake check`
+again. Without this step, a Dependabot pull request fails the package check
+with a hash mismatch.
 
 To build the package with the Git revision as its version, run `nix build`.
 This build also runs the Go tests.

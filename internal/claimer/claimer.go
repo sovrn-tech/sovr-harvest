@@ -108,9 +108,9 @@ type action struct {
 	fees     *prometheus.CounterVec // validator
 	nextTime *prometheus.GaugeVec   // validator
 	sched    map[string]*schedule   // by validator
-	// plan decides if a tx of this action can go for v. It returns errSkip
-	// if there is nothing to send, or an error if the action cannot run.
-	plan func(v config.Validator, s *chain.Snapshot) (msgBuilder, error)
+	// plan decides if a tx of this action can go for v. If it can, plan
+	// returns its msgBuilder. If not, plan returns nil and the outcome.
+	plan func(v config.Validator, s *chain.Snapshot) (msgBuilder, outcome)
 	// record updates the metrics for a confirmed tx of this action. It
 	// returns the log attributes of the result, other than the value.
 	record func(val string, res *sdk.TxResponse, value math.Int) []any
@@ -129,8 +129,8 @@ type sentTx struct {
 	a     *action
 	hash  string
 	fee   math.Int
-	value math.Int // the value of the tx for a.record
-	sent  time.Time
+	value math.Int  // the value of the tx for a.record
+	sent  time.Time // when the claimer started to track it for later
 }
 
 // New returns a Claimer for the validators in cfg. All claims and restakes
@@ -236,9 +236,8 @@ func (c *Claimer) pollOne(ctx context.Context, v config.Validator, mode Mode) (e
 	// sequence.
 	var lateErr error
 	if u := c.unconfirmed[val]; u != nil {
-		if lateErr = c.resolveUnconfirmed(ctx, val); lateErr != nil {
-			c.backOff(u.a, val)
-		}
+		log := c.log.With("validator", val, "action", u.a.name)
+		_, lateErr = c.settle(u.a, val, c.resolveUnconfirmed(ctx, u), log)
 	}
 
 	// Only a restake uses the withdraw address. A fault in this query must
@@ -275,49 +274,19 @@ func (c *Claimer) pollOne(ctx context.Context, v config.Validator, mode Mode) (e
 	return err
 }
 
-// run plans and sends a tx of a if a is due. It reports if it sent a tx,
-// tried to send one, or found that a cannot run.
+// run makes one attempt of a if a is due. It reports if the attempt used the
+// one tx of this poll.
 func (c *Claimer) run(ctx context.Context, a *action, v config.Validator, s *chain.Snapshot, mode Mode) (bool, error) {
 	val := v.OperatorAddress
 	if mode == ModeScheduled && c.now().Before(a.sched[val].next) {
 		return false, nil
 	}
-	mk, err := a.plan(v, s)
-	if err == nil {
-		err = c.send(ctx, a, v, s, mode == ModeDryRun, mk)
+	log := c.log.With("validator", val, "height", s.Height, "action", a.name)
+	mk, o := a.plan(v, s)
+	if mk != nil {
+		o = c.send(ctx, a, v, s, mode == ModeDryRun, mk, log)
 	}
-	switch {
-	case err == nil:
-		return true, nil
-	case errors.Is(err, errSkip):
-		// The claimer sent nothing, so no tx fails. Without this reset,
-		// failures would stay above 0 until the next successful tx if skips
-		// come after a failure. For example, a person claims the rewards
-		// manually, and the rewards are then less than min_claim.
-		c.setFailures(a, val, 0)
-		return false, nil
-	case errors.Is(err, chain.ErrBroadcastUnknown):
-		// The result of the tx is not known yet. resolveUnconfirmed records it.
-		// A backoff here would count one failed tx two times.
-		return true, err
-	default:
-		c.backOff(a, val)
-		return true, err
-	}
-}
-
-// backOff records one more failed tx of a for val, and sets a later time
-// for its next tx.
-func (c *Claimer) backOff(a *action, val string) {
-	st := a.sched[val]
-	c.setFailures(a, val, st.failures+1)
-	st.next = c.now().Add(backoff(st.failures))
-	a.nextTime.WithLabelValues(val).Set(float64(st.next.Unix()))
-}
-
-func (c *Claimer) setFailures(a *action, val string, n int) {
-	a.sched[val].failures = n
-	a.failures.WithLabelValues(val).Set(float64(n))
+	return c.settle(a, val, o, log)
 }
 
 func (c *Claimer) observe(v config.Validator, s *chain.Snapshot) {
@@ -376,10 +345,6 @@ func (c *Claimer) observeNext(a *action, val string) {
 	a.nextTime.WithLabelValues(val).Set(float64(next.Unix()))
 }
 
-// errSkip marks a tx that the claimer did not send on purpose. It is not
-// a failure.
-var errSkip = errors.New("skipped")
-
 var (
 	msgTypeCommission     = sdk.MsgTypeURL(&distrtypes.MsgWithdrawValidatorCommission{})
 	msgTypeSelfDelegation = sdk.MsgTypeURL(&distrtypes.MsgWithdrawDelegatorReward{})
@@ -421,43 +386,32 @@ func Plan(v config.Validator, s *chain.Snapshot) ([]sdk.Msg, math.Int) {
 }
 
 // claim is the plan of the claim action.
-func (c *Claimer) claim(v config.Validator, s *chain.Snapshot) (msgBuilder, error) {
+func (c *Claimer) claim(v config.Validator, s *chain.Snapshot) (msgBuilder, outcome) {
 	msgs, total := Plan(v, s)
 	if len(msgs) == 0 || total.LT(v.MinClaimInt()) {
-		c.claims.attempts.WithLabelValues(v.OperatorAddress, metrics.ResultBelowThreshold).Inc()
-		c.log.Info("pending rewards below min_claim", "validator", v.OperatorAddress, "height", s.Height,
+		return nil, skip(metrics.ResultBelowThreshold, "pending rewards below min_claim",
 			"pending", total.String(), "min_claim", v.MinClaim)
-		return nil, errSkip
 	}
-	return func(math.Int) ([]sdk.Msg, math.Int) { return msgs, total }, nil
+	return func(math.Int) ([]sdk.Msg, math.Int) { return msgs, total }, outcome{}
 }
 
 // restake is the plan of the restake action. The tx delegates the spendable
 // balance of the operator account, minus restake_reserve, to the validator.
-func (c *Claimer) restake(v config.Validator, s *chain.Snapshot) (msgBuilder, error) {
+func (c *Claimer) restake(v config.Validator, s *chain.Snapshot) (msgBuilder, outcome) {
 	val := v.OperatorAddress
 	_, result, err := c.planRestake(v, s, math.NewInt(c.cfg.MaxFee))
 	switch result {
 	case "":
 	case metrics.ResultBelowThreshold, metrics.ResultValidatorNotBonded:
-		c.restakes.attempts.WithLabelValues(val, result).Inc()
-		c.log.Info("restake skipped", "validator", val, "height", s.Height, "result", result, "reason", err)
-		return nil, errSkip
+		return nil, skip(result, "restake skipped", "result", result, "reason", err)
 	case metrics.ResultNoGrant, metrics.ResultGrantLimit:
-		c.restakes.attempts.WithLabelValues(val, result).Inc()
-		c.m.Errors.WithLabelValues(val, metrics.StageGrant).Inc()
-		return nil, err
+		return nil, fail(result, metrics.StageGrant, err)
 	case metrics.ResultFailed:
-		c.restakes.attempts.WithLabelValues(val, result).Inc()
-		c.m.Errors.WithLabelValues(val, metrics.StageQuery).Inc()
-		return nil, err
+		return nil, fail(result, metrics.StageQuery, err)
 	case metrics.ResultWithdrawAddressMismatch:
-		c.restakes.attempts.WithLabelValues(val, result).Inc()
-		c.m.Errors.WithLabelValues(val, metrics.StageWithdrawAddress).Inc()
-		return nil, err
+		return nil, fail(result, metrics.StageWithdrawAddress, err)
 	default:
-		c.restakes.attempts.WithLabelValues(val, result).Inc()
-		return nil, err
+		return nil, fail(result, "", err)
 	}
 	return func(fee math.Int) ([]sdk.Msg, math.Int) {
 		amt := c.restakeAmount(v, s, fee)
@@ -466,7 +420,7 @@ func (c *Claimer) restake(v config.Validator, s *chain.Snapshot) (msgBuilder, er
 			ValidatorAddress: val,
 			Amount:           sdk.NewCoin(c.cfg.Denom, amt),
 		}}, amt
-	}, nil
+	}, outcome{}
 }
 
 // planRestake returns the amount that a restake for v can delegate if its
@@ -580,8 +534,9 @@ func checkDelegateGrant(val, denom string, s *chain.Snapshot, deadline time.Time
 	return nil
 }
 
-// send sends one tx of a for v, with the msgs that mk makes. The claimer
-// does not send a tx whose fee is equal to or more than its value.
+// send sends one tx of a for v, with the msgs that mk makes, and returns the
+// outcome. The claimer does not send a tx whose fee is equal to or more than
+// its value.
 //
 // send calls mk with max_fee for the simulation. After it knows the fee, it
 // calls mk again with the fee. Only the amounts in the msgs can change
@@ -591,20 +546,7 @@ func checkDelegateGrant(val, denom string, s *chain.Snapshot, deadline time.Time
 // All steps up to and including the fee checks use only public data. send
 // gets the mnemonic only after these checks pass.
 func (c *Claimer) send(ctx context.Context, a *action, v config.Validator, s *chain.Snapshot, dryRun bool,
-	mk msgBuilder) error {
-	val := v.OperatorAddress
-	log := c.log.With("validator", val, "height", s.Height, "action", a.name)
-	skip := func(result, msg string, args ...any) error {
-		a.attempts.WithLabelValues(val, result).Inc()
-		log.Info(msg, args...)
-		return errSkip
-	}
-	// fail records a tx attempt that failed at stage.
-	fail := func(stage string, err error) error {
-		c.m.Errors.WithLabelValues(val, stage).Inc()
-		a.attempts.WithLabelValues(val, metrics.ResultFailed).Inc()
-		return err
-	}
+	mk msgBuilder, log *slog.Logger) outcome {
 
 	msgs, _ := mk(math.NewInt(c.cfg.MaxFee))
 	if s.Grantee != nil {
@@ -616,9 +558,8 @@ func (c *Claimer) send(ctx context.Context, a *action, v config.Validator, s *ch
 			typ := sdk.MsgTypeURL(m)
 			g, ok := s.Grants[typ]
 			if !ok || (g.Expiry != nil && !g.Expiry.After(deadline)) {
-				a.attempts.WithLabelValues(val, metrics.ResultNoGrant).Inc()
-				c.m.Errors.WithLabelValues(val, metrics.StageGrant).Inc()
-				return fmt.Errorf("no unexpired authz grant from %s to %s for %s", s.Operator.Address, s.Grantee.Address, typ)
+				return fail(metrics.ResultNoGrant, metrics.StageGrant,
+					fmt.Errorf("no unexpired authz grant from %s to %s for %s", s.Operator.Address, s.Grantee.Address, typ))
 			}
 		}
 	}
@@ -648,10 +589,10 @@ func (c *Claimer) send(ctx context.Context, a *action, v config.Validator, s *ch
 	}
 	gasUsed, err := c.chain.Simulate(ctx, tx, simPub, from.Sequence)
 	if err != nil {
-		return fail(metrics.StageSimulate, err)
+		return failAt(metrics.StageSimulate, err)
 	}
 	if gasUsed == 0 || gasUsed > maxSimGas {
-		return fail(metrics.StageSimulate, fmt.Errorf("simulation reported implausible gas used %d", gasUsed))
+		return failAt(metrics.StageSimulate, fmt.Errorf("simulation reported implausible gas used %d", gasUsed))
 	}
 	// gas_adjustment is 10 or less, so this cannot overflow.
 	tx.GasLimit = uint64(float64(gasUsed) * c.cfg.GasAdjustment)
@@ -660,8 +601,7 @@ func (c *Claimer) send(ctx context.Context, a *action, v config.Validator, s *ch
 	tx.Fee = sdk.NewCoins(sdk.NewCoin(c.cfg.Denom, feeAmt))
 
 	if feeAmt.GT(math.NewInt(c.cfg.MaxFee)) {
-		a.attempts.WithLabelValues(val, metrics.ResultFeeTooHigh).Inc()
-		return fmt.Errorf("fee %s exceeds max_fee %d", feeAmt, c.cfg.MaxFee)
+		return fail(metrics.ResultFeeTooHigh, "", fmt.Errorf("fee %s exceeds max_fee %d", feeAmt, c.cfg.MaxFee))
 	}
 	msgs, value := mk(feeAmt)
 	tx.Msgs = wrap(msgs)
@@ -669,77 +609,55 @@ func (c *Claimer) send(ctx context.Context, a *action, v config.Validator, s *ch
 	case feeAmt.GTE(value):
 		return skip(metrics.ResultBelowThreshold, "fee would eat the "+a.name, "fee", feeAmt.String(), a.valueKey, value.String())
 	case from.Balance.LT(feeAmt):
-		a.attempts.WithLabelValues(val, metrics.ResultInsufficientBalance).Inc()
-		return fmt.Errorf("%s balance %s cannot pay fee %s", from.Address, from.Balance, feeAmt)
+		return fail(metrics.ResultInsufficientBalance, "",
+			fmt.Errorf("%s balance %s cannot pay fee %s", from.Address, from.Balance, feeAmt))
 	}
 
-	log = log.With("signer", from.Address.String(), a.valueKey, value.String(), "gas_limit", tx.GasLimit, "fee", feeAmt.String())
+	attrs := []any{"signer", from.Address.String(), a.valueKey, value.String(), "gas_limit", tx.GasLimit, "fee", feeAmt.String()}
 	if dryRun {
-		return skip(metrics.ResultDryRun, "dry run: would send "+a.name)
+		return skip(metrics.ResultDryRun, "dry run: would send "+a.name, attrs...)
 	}
 
 	// loadKey makes sure that the derived address is correct. Also make sure
 	// that the on-chain pubkey is correct.
 	key, err := c.loadKey(ctx, v, from.Address)
 	if err != nil {
-		return fail(metrics.StageSecret, err)
+		return failAt(metrics.StageSecret, err)
 	}
 	defer key.Wipe()
 	if from.PubKey != nil && !key.PubKey().Equals(from.PubKey) {
-		return fail(metrics.StageSecret, errors.New("derived pubkey does not match the pubkey on chain"))
+		return failAt(metrics.StageSecret, errors.New("derived pubkey does not match the pubkey on chain"))
 	}
 	txBytes, err := c.chain.Sign(ctx, tx, key.PrivKey(), s.ChainID, from.AccountNumber, from.Sequence)
 	key.Wipe()
 	if err != nil {
-		return fail(metrics.StageSign, err)
+		return failAt(metrics.StageSign, err)
 	}
 
 	hash, err := c.chain.Broadcast(ctx, txBytes)
+	sent := &sentTx{a: a, hash: hash, fee: feeAmt, value: value}
 	switch {
 	case errors.Is(err, chain.ErrBroadcastUnknown):
-		// The node can have the tx. Track it as an unconfirmed tx, so that a
-		// later poll records its one result. Thus, do not count an attempt here.
-		c.unconfirmed[val] = &sentTx{a: a, hash: hash, fee: feeAmt, value: value, sent: c.now()}
-		c.m.Errors.WithLabelValues(val, metrics.StageBroadcast).Inc()
-		return err
+		// The node can have the tx. Thus, it is pending, and not failed.
+		return outcome{kind: outcomePending, stage: metrics.StageBroadcast, err: err, tx: sent}
 	case err != nil:
-		return fail(metrics.StageBroadcast, err)
+		return failAt(metrics.StageBroadcast, err)
 	}
-	log = log.With("tx", hash)
-	log.Info(a.name + " tx broadcast")
+	attrs = append(attrs, "tx", hash)
+	log.Info(a.name+" tx broadcast", attrs...)
 
 	wctx, cancel := context.WithTimeout(ctx, c.cfg.TxTimeout.Duration)
 	defer cancel()
 	res, err := c.chain.WaitTx(wctx, hash)
-	if err != nil {
-		if res == nil {
-			// The tx was not in a block in time, but it can still get into one.
-			// The claimer records its result when a later poll finds it or stops
-			// the search.
-			c.unconfirmed[val] = &sentTx{a: a, hash: hash, fee: feeAmt, value: value, sent: c.now()}
-			log.Warn(a.name+" tx not confirmed within tx_timeout; will look for it on later polls", "err", err)
-			return nil
-		}
-		// The tx is in a block, but it failed. The chain still took its fee.
-		a.fees.WithLabelValues(val).Add(metrics.Float(feeAmt))
-		return fail(metrics.StageConfirm, err)
+	switch {
+	case res == nil && err != nil:
+		// The tx was not in a block in time, but it can still get into one.
+		return outcome{kind: outcomePending, tx: sent,
+			msg: a.name + " tx not confirmed within tx_timeout; will look for it on later polls", attrs: append(attrs, "err", err)}
+	case err != nil:
+		return outcome{kind: outcomeFailed, result: metrics.ResultFailed, stage: metrics.StageConfirm, err: err, tx: sent, res: res}
 	}
-	c.confirmed(a, val, res, feeAmt, value, log, a.name+" confirmed")
-	return nil
-}
-
-// confirmed records a successful tx of a and schedules the next one.
-func (c *Claimer) confirmed(a *action, val string, res *sdk.TxResponse, fee, value math.Int, log *slog.Logger, msg string) {
-	a.fees.WithLabelValues(val).Add(metrics.Float(fee))
-	a.attempts.WithLabelValues(val, metrics.ResultSuccess).Inc()
-	attrs := a.record(val, res, value)
-
-	c.setFailures(a, val, 0)
-	st := a.sched[val]
-	st.next = c.now().Add(a.interval + c.jitter(c.cfg.ClaimJitter.Duration))
-	a.nextTime.WithLabelValues(val).Set(float64(st.next.Unix()))
-	log.Info(msg, append([]any{"block", res.Height, "gas_used", res.GasUsed}, append(attrs,
-		"next_"+a.name, st.next.Format(time.RFC3339))...)...)
+	return outcome{kind: outcomeSucceeded, result: metrics.ResultSuccess, tx: sent, res: res, msg: a.name + " confirmed", attrs: attrs}
 }
 
 // recordClaim updates the claim metrics from the events of a confirmed
@@ -765,39 +683,30 @@ func (c *Claimer) recordRestake(val string, _ *sdk.TxResponse, amount math.Int) 
 	return nil
 }
 
-// resolveUnconfirmed looks for a tx in c.unconfirmed. When the
-// result is known, it records the result. The result is a success if the tx
-// is in a block and did not fail. The result is a failure if the tx failed,
-// or if lateGiveUp passed and the tx was not found. For a failure,
-// resolveUnconfirmed returns an error. While the tx is pending, it keeps
-// the tx in c.unconfirmed.
-func (c *Claimer) resolveUnconfirmed(ctx context.Context, val string) error {
-	u := c.unconfirmed[val]
+// resolveUnconfirmed looks for the pending tx u and returns its outcome. The
+// outcome is a success if the tx is in a block and did not fail. It is a
+// failure if the tx failed, or if lateGiveUp passed and the tx was not found.
+// If not, the tx stays pending.
+func (c *Claimer) resolveUnconfirmed(ctx context.Context, u *sentTx) outcome {
 	a := u.a
-	log := c.log.With("validator", val, "action", a.name, "tx", u.hash, a.valueKey, u.value.String())
 	wctx, cancel := context.WithTimeout(ctx, lateCheckTimeout)
 	defer cancel()
 	res, err := c.chain.WaitTx(wctx, u.hash)
-	fail := func(err error) error {
-		delete(c.unconfirmed, val)
-		c.m.Errors.WithLabelValues(val, metrics.StageConfirm).Inc()
-		a.attempts.WithLabelValues(val, metrics.ResultFailed).Inc()
-		return err
-	}
+	failed := outcome{kind: outcomeFailed, result: metrics.ResultFailed, stage: metrics.StageConfirm, tx: u, res: res}
 	switch {
 	case res == nil && c.now().Sub(u.sent) < lateGiveUp:
-		return nil
+		return outcome{kind: outcomePending, tx: u}
 	case res == nil:
-		return fail(fmt.Errorf("giving up on unconfirmed %s tx %s (%s %s, sent %s): not found within %v: %w",
-			a.name, u.hash, a.valueKey, u.value, u.sent.Format(time.RFC3339), lateGiveUp, err))
+		failed.err = fmt.Errorf("giving up on unconfirmed %s tx %s (%s %s, sent %s): not found within %v: %w",
+			a.name, u.hash, a.valueKey, u.value, u.sent.Format(time.RFC3339), lateGiveUp, err)
+		return failed
 	case err != nil:
-		a.fees.WithLabelValues(val).Add(metrics.Float(u.fee))
-		return fail(fmt.Errorf("unconfirmed %s tx %s (%s %s) landed but failed: %w",
-			a.name, u.hash, a.valueKey, u.value, err))
+		failed.err = fmt.Errorf("unconfirmed %s tx %s (%s %s) landed but failed: %w",
+			a.name, u.hash, a.valueKey, u.value, err)
+		return failed
 	}
-	delete(c.unconfirmed, val)
-	c.confirmed(a, val, res, u.fee, u.value, log, "unconfirmed "+a.name+" tx confirmed late")
-	return nil
+	return outcome{kind: outcomeSucceeded, result: metrics.ResultSuccess, tx: u, res: res,
+		msg: "unconfirmed " + a.name + " tx confirmed late", attrs: []any{"tx", u.hash, a.valueKey, u.value.String()}}
 }
 
 func (c *Claimer) loadKey(ctx context.Context, v config.Validator, want sdk.AccAddress) (*signer.Key, error) {

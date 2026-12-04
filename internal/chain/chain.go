@@ -122,6 +122,7 @@ type protoNamedCodec struct{ encoding.Codec }
 
 func (protoNamedCodec) Name() string { return "proto" }
 
+// Close closes the gRPC connection. Do not use c after Close.
 func (c *Client) Close() error { return c.conn.Close() }
 
 // Account is an on-chain account that can sign and pay for a claim tx.

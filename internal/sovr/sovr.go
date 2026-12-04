@@ -3,6 +3,7 @@
 package sovr
 
 import (
+	"fmt"
 	"sync"
 
 	sdk "github.com/cosmos/cosmos-sdk/types"
@@ -13,7 +14,12 @@ const (
 	ValidatorPrefix = "sovrvaloper"
 	ConsensusPrefix = "sovrvalcons"
 	CoinType        = 118
+	// Denom is the base unit of the chain. The metric names contain it.
+	Denom = "usovr"
 )
+
+// DefaultHDPath is the HD path of the first account for CoinType.
+var DefaultHDPath = fmt.Sprintf("m/44'/%d'/0'/0/0", CoinType)
 
 var once sync.Once
 

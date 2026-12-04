@@ -29,8 +29,9 @@ func TestSignVerifies(t *testing.T) {
 			&distrtypes.MsgWithdrawValidatorCommission{ValidatorAddress: val},
 			&distrtypes.MsgWithdrawDelegatorReward{DelegatorAddress: acc.String(), ValidatorAddress: val},
 		},
-		GasLimit: 200000,
-		Fee:      sdk.NewCoins(sdk.NewInt64Coin("usovr", 400)),
+		GasLimit:      200000,
+		Fee:           sdk.NewCoins(sdk.NewInt64Coin("usovr", 400)),
+		TimeoutHeight: 4242,
 	}
 	const chainID, accNum, seq = "sovr-1", uint64(186), uint64(3)
 	bz, err := c.Sign(context.Background(), tx, priv, chainID, accNum, seq)
@@ -41,6 +42,9 @@ func TestSignVerifies(t *testing.T) {
 	decoded, err := c.txCfg.TxDecoder()(bz)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if th, ok := decoded.(sdk.TxWithTimeoutHeight); !ok || th.GetTimeoutHeight() != 4242 {
+		t.Fatalf("decoded timeout height = %v, want 4242", decoded)
 	}
 	sigTx := decoded.(authsigning.Tx)
 	sigs, err := sigTx.GetSignaturesV2()

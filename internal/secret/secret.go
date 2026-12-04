@@ -119,6 +119,12 @@ func (f File) Fetch(_ context.Context, ref string) ([]byte, error) {
 		return nil, fmt.Errorf("secrets file %s must not be readable by group or other (mode %o)",
 			path, fi.Mode().Perm())
 	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("secrets file %s is not a regular file", path)
+	}
+	if err := checkOwner(fi, path); err != nil {
+		return nil, err
+	}
 	// The decoder returns Go strings. We cannot write zeros over strings.
 	// When this function returns, the program has no reference to them.
 	var m map[string]string

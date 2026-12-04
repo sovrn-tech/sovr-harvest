@@ -21,6 +21,7 @@ import (
 	"log/slog"
 	stdmath "math"
 	"math/rand/v2"
+	"runtime/debug"
 	"time"
 
 	"cosmossdk.io/math"
@@ -65,6 +66,12 @@ const (
 	// A very large value would overflow the gas limit and fee arithmetic.
 	maxSimGas = 5_000_000
 
+	// timeoutHeightBlocks is the number of blocks after the snapshot height
+	// that a signed tx stays valid. The node reports the height. Thus, this
+	// value bounds how long a node can hold a tx, but it cannot stop a node
+	// that lies about the height.
+	timeoutHeightBlocks = 50
+
 	// If the confirmation of a claim tx times out, the next polls look for the
 	// tx again. Each lookup has the time limit lateCheckTimeout. The polls stop
 	// when they find the tx, or when lateGiveUp has passed since the claimer
@@ -85,8 +92,8 @@ type Claimer struct {
 	claims   *action
 	restakes *action
 	// unconfirmed holds, for each validator, a tx that the claimer broadcast,
-	// but that was not in a block before tx_timeout. It can still get into a
-	// block. Thus, the claimer sends no new tx for that validator until it
+	// but that was not in a block before tx_timeout, or for which the result
+	// of the broadcast is unknown. It can still get into a block. Thus, the claimer sends no new tx for that validator until it
 	// finds this tx or stops the search. A new tx would use the same sequence,
 	// and only one of the two txs could get into a block.
 	unconfirmed map[string]*sentTx
@@ -206,7 +213,17 @@ func (c *Claimer) Poll(ctx context.Context, mode Mode) error {
 	return nil
 }
 
-func (c *Claimer) pollOne(ctx context.Context, v config.Validator, mode Mode) error {
+func (c *Claimer) pollOne(ctx context.Context, v config.Validator, mode Mode) (err error) {
+	// Last-resort guard. A panic for one validator must not stop the process,
+	// and must not stop the polls for the other validators.
+	defer func() {
+		if r := recover(); r != nil {
+			c.m.Errors.WithLabelValues(v.OperatorAddress, "panic").Inc()
+			c.log.Error("recovered from a panic in poll", "validator", v.OperatorAddress,
+				"panic", r, "stack", string(debug.Stack()))
+			err = fmt.Errorf("panic: %v", r)
+		}
+	}()
 	val := v.OperatorAddress
 	valoper, err := sdk.ValAddressFromBech32(val)
 	if err != nil {
@@ -225,7 +242,9 @@ func (c *Claimer) pollOne(ctx context.Context, v config.Validator, mode Mode) er
 	// Only a restake uses the withdraw address. A fault in this query must
 	// not stop the claims. Snapshot thus keeps that error in the snapshot,
 	// and only the restake fails.
-	snap, err := c.chain.Snapshot(ctx, valoper, c.cfg.Denom, v.Grantee(), v.Restake)
+	// Always get the withdraw address. A claim sends the rewards to it. Thus,
+	// the operator must see a change. The query error does not stop a claim.
+	snap, err := c.chain.Snapshot(ctx, valoper, c.cfg.Denom, v.Grantee(), true)
 	if err != nil {
 		c.m.Errors.WithLabelValues(val, "query").Inc()
 		return errors.Join(lateErr, err)
@@ -273,6 +292,10 @@ func (c *Claimer) run(ctx context.Context, a *action, v config.Validator, s *cha
 		// manually, and the rewards are then less than min_claim.
 		c.setFailures(a, val, 0)
 		return false, nil
+	case errors.Is(err, chain.ErrBroadcastUnknown):
+		// The result of the tx is not known yet. resolveUnconfirmed records it.
+		// A backoff here would count one failed tx two times.
+		return true, err
 	default:
 		c.backOff(a, val)
 		return true, err
@@ -304,6 +327,16 @@ func (c *Claimer) observe(v config.Validator, s *chain.Snapshot) {
 	c.m.ValidatorBonded.WithLabelValues(val).Set(metrics.Bool(s.Bonded))
 	c.m.ValidatorJailed.WithLabelValues(val).Set(metrics.Bool(s.Jailed))
 	c.m.ValidatorTokens.WithLabelValues(val).Set(metrics.Float(s.Tokens))
+	// The query sets the withdraw address only on success. If it fails, keep
+	// the last known value.
+	if s.WithdrawAddress != nil {
+		c.m.WithdrawAddressMatchesOperator.WithLabelValues(val).Set(metrics.Bool(s.WithdrawAddress.Equals(s.Operator.Address)))
+	} else if !v.Restake {
+		// A restake reports this error on its own. A claim continues, but the
+		// operator must know that the check did not run.
+		c.log.Warn("withdraw address query failed; the claimer keeps the last known value",
+			"validator", val, "err", s.WithdrawAddressErr)
+	}
 	from := s.Signer()
 	c.m.AccountBalance.WithLabelValues(val, from.Address.String(), "signer").Set(metrics.Float(from.Balance))
 	if s.Grantee != nil {
@@ -606,6 +639,9 @@ func (c *Claimer) send(ctx context.Context, a *action, v config.Validator, s *ch
 	}
 
 	tx := chain.Tx{Msgs: wrap(msgs), Memo: c.cfg.Memo}
+	if s.Height > 0 {
+		tx.TimeoutHeight = uint64(s.Height) + timeoutHeightBlocks
+	}
 	gasUsed, err := c.chain.Simulate(ctx, tx, simPub, from.Sequence)
 	if err != nil {
 		return fail("simulate", err)
@@ -655,7 +691,14 @@ func (c *Claimer) send(ctx context.Context, a *action, v config.Validator, s *ch
 	}
 
 	hash, err := c.chain.Broadcast(ctx, txBytes)
-	if err != nil {
+	switch {
+	case errors.Is(err, chain.ErrBroadcastUnknown):
+		// The node can have the tx. Track it as an unconfirmed tx, so that a
+		// later poll records its one result. Thus, do not count an attempt here.
+		c.unconfirmed[val] = &sentTx{a: a, hash: hash, fee: feeAmt, value: value, sent: c.now()}
+		c.m.Errors.WithLabelValues(val, "broadcast").Inc()
+		return err
+	case err != nil:
 		return fail("broadcast", err)
 	}
 	log = log.With("tx", hash)
@@ -718,7 +761,7 @@ func (c *Claimer) recordRestake(val string, _ *sdk.TxResponse, amount math.Int) 
 	return nil
 }
 
-// resolveUnconfirmed looks for a tx whose confirmation timed out. When the
+// resolveUnconfirmed looks for a tx in c.unconfirmed. When the
 // result is known, it records the result. The result is a success if the tx
 // is in a block and did not fail. The result is a failure if the tx failed,
 // or if lateGiveUp passed and the tx was not found. For a failure,

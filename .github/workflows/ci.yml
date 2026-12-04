@@ -34,5 +34,9 @@ jobs:
           save: ${{ github.ref == 'refs/heads/main' }}
       # Runs the Go tests, the NixOS module check, and the promtool alert tests.
       - run: nix flake check --print-build-logs
+      # Checks the Go module set against the Go vulnerability database. The
+      # script accepts the vulnerabilities that have no fix. The check needs
+      # network access, so it is not a flake check.
+      - run: nix develop -c scripts/govulncheck.sh
       # The OCI image is not in the checks. Build it to find errors early.
       - run: nix build .#docker --print-build-logs

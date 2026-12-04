@@ -25,6 +25,8 @@ groups:
         # Two failures in a row. Thus, one temporary failure does not page if the
         # 5m retry is successful. This alert covers all failures: secret fetch,
         # wrong mnemonic, simulate, fee limits, missing grant, broadcast, confirm.
+        # After an unknown broadcast result, the failure counts only when the tx
+        # fails or the claimer stops the search for it.
         expr: sovr_harvest_claim_consecutive_failures >= 2
         annotations:
           summary: "{{ $labels.validator }}: {{ $value }} claim attempts in a row failed; see sovr_harvest_errors_total by stage"
@@ -61,6 +63,14 @@ groups:
         expr: sovr_harvest_authz_grant_expiry_timestamp_seconds - time() < 14 * 86400
         annotations:
           summary: authz grant for {{ $labels.msg_type }} is missing or expires within 14 days
+      - alert: SovrHarvestWithdrawAddressChanged
+        # The rewards go to an account that is not the operator account. A
+        # restake stops. A claim still sends the rewards to that address. The
+        # gauge is 0 at startup and until the first successful query.
+        expr: sovr_harvest_withdraw_address_matches_operator == 0
+        for: 1h
+        annotations:
+          summary: "{{ $labels.validator }}: rewards go to a withdraw address that is not the operator account"
       - alert: SovrValidatorNotBonded
         expr: sovr_harvest_validator_bonded == 0 or sovr_harvest_validator_jailed == 1
         for: 10m

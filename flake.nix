@@ -69,6 +69,7 @@
             go
             gopls
             govulncheck
+            jq
             grpcurl
           ];
           CGO_ENABLED = 0;

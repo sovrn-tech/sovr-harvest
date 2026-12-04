@@ -138,6 +138,10 @@ func serve(ctx context.Context, cfg *config.Config, cl *claimer.Claimer, m *metr
 		return err
 	}
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	if !cfg.ListenLocal() {
+		log.Warn("metrics listen address is not loopback: anyone who can reach the port reads the metrics and health data",
+			"listen", ln.Addr().String())
+	}
 	go func() {
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Error("metrics server", "err", err)

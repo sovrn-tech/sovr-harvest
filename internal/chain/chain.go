@@ -4,9 +4,12 @@ package chain
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"cosmossdk.io/math"
@@ -176,6 +179,19 @@ func (s *Snapshot) Signer() *Account {
 	return &s.Operator
 }
 
+// decAmount reads the amount of denom from coins. It returns an error if the
+// node left the amount field out. The node controls the wire bytes. A coin
+// with no amount decodes to a nil LegacyDec, and TruncateInt then dereferences
+// nil.
+func decAmount(coins sdk.DecCoins, denom string) (math.Int, error) {
+	for _, c := range coins {
+		if c.Denom == denom && c.Amount.IsNil() {
+			return math.Int{}, fmt.Errorf("node returned a %s coin without an amount", denom)
+		}
+	}
+	return coins.AmountOf(denom).TruncateInt(), nil
+}
+
 // Snapshot queries the chain for valoper. If grantee is not nil, it also
 // gets that account and the authz grants that the operator gave to it. If
 // withdraw is true, it also gets the withdraw address of the operator. If
@@ -199,6 +215,9 @@ func (c *Client) Snapshot(ctx context.Context, valoper sdk.ValAddress, denom str
 	val, err := c.staking.Validator(ctx, &stakingtypes.QueryValidatorRequest{ValidatorAddr: valoper.String()})
 	if err != nil {
 		return nil, fmt.Errorf("validator: %w", err)
+	}
+	if val.Validator.Tokens.IsNil() {
+		return nil, errors.New("validator: node returned no tokens")
 	}
 	s.Moniker = val.Validator.Description.Moniker
 	s.Bonded = val.Validator.Status == stakingtypes.Bonded
@@ -226,13 +245,17 @@ func (c *Client) Snapshot(ctx context.Context, valoper sdk.ValAddress, denom str
 	if err != nil {
 		return nil, fmt.Errorf("outstanding rewards: %w", err)
 	}
-	s.Outstanding = out.Rewards.Rewards.AmountOf(denom).TruncateInt()
+	if s.Outstanding, err = decAmount(out.Rewards.Rewards, denom); err != nil {
+		return nil, fmt.Errorf("outstanding rewards: %w", err)
+	}
 
 	com, err := c.distr.ValidatorCommission(ctx, &distrtypes.QueryValidatorCommissionRequest{ValidatorAddress: valoper.String()})
 	if err != nil {
 		return nil, fmt.Errorf("commission: %w", err)
 	}
-	s.Commission = com.Commission.Commission.AmountOf(denom).TruncateInt()
+	if s.Commission, err = decAmount(com.Commission.Commission, denom); err != nil {
+		return nil, fmt.Errorf("commission: %w", err)
+	}
 
 	s.SelfRewards = math.ZeroInt()
 	rew, err := c.distr.DelegationTotalRewards(ctx, &distrtypes.QueryDelegationTotalRewardsRequest{DelegatorAddress: acc.String()})
@@ -241,7 +264,9 @@ func (c *Client) Snapshot(ctx context.Context, valoper sdk.ValAddress, denom str
 	}
 	for _, r := range rew.Rewards {
 		if r.ValidatorAddress == valoper.String() {
-			s.SelfRewards = r.Reward.AmountOf(denom).TruncateInt()
+			if s.SelfRewards, err = decAmount(r.Reward, denom); err != nil {
+				return nil, fmt.Errorf("delegation rewards: %w", err)
+			}
 		}
 	}
 	return s, nil
@@ -309,7 +334,14 @@ func (c *Client) accountFallback(ctx context.Context, addr sdk.AccAddress) (sdk.
 	return acc, nil
 }
 
+// withdrawAddressTimeout is the maximum time for the withdraw address query.
+// The query is optional. A stalled query must not use the time that the
+// required queries and the claim need.
+var withdrawAddressTimeout = 5 * time.Second
+
 func (c *Client) withdrawAddress(ctx context.Context, delegator sdk.AccAddress) (sdk.AccAddress, error) {
+	ctx, cancel := context.WithTimeout(ctx, withdrawAddressTimeout)
+	defer cancel()
 	res, err := c.distr.DelegatorWithdrawAddress(ctx, &distrtypes.QueryDelegatorWithdrawAddressRequest{DelegatorAddress: delegator.String()})
 	if err != nil {
 		return nil, fmt.Errorf("withdraw address: %w", err)
@@ -321,10 +353,15 @@ func (c *Client) withdrawAddress(ctx context.Context, delegator sdk.AccAddress) 
 	return addr, nil
 }
 
+// maxGrantPages bounds the number of authz grant pages that the client reads.
+// A node that controls the wire bytes can return a new NextKey forever. Each
+// page then costs network and CPU.
+const maxGrantPages = 10
+
 func (c *Client) grants(ctx context.Context, granter, grantee sdk.AccAddress) (map[string]Grant, error) {
 	out := map[string]Grant{}
 	req := &authz.QueryGrantsRequest{Granter: granter.String(), Grantee: grantee.String()}
-	for {
+	for page := 0; ; page++ {
 		res, err := c.authz.Grants(ctx, req)
 		if err != nil {
 			return nil, fmt.Errorf("authz grants: %w", err)
@@ -344,6 +381,9 @@ func (c *Client) grants(ctx context.Context, granter, grantee sdk.AccAddress) (m
 		}
 		if res.Pagination == nil || len(res.Pagination.NextKey) == 0 {
 			return out, nil
+		}
+		if page+1 >= maxGrantPages {
+			return nil, fmt.Errorf("authz grants: node returned more than %d pages", maxGrantPages)
 		}
 		req.Pagination = &query.PageRequest{Key: res.Pagination.NextKey}
 	}
@@ -374,6 +414,10 @@ type Tx struct {
 	GasLimit uint64
 	Fee      sdk.Coins
 	Memo     string
+	// TimeoutHeight is the block height after which the chain rejects the tx.
+	// 0 means no timeout. The node reports the height. Thus, this value is a
+	// hardening step, not a security control.
+	TimeoutHeight uint64
 }
 
 func (c *Client) build(tx Tx, pub cryptotypes.PubKey, seq uint64) (client.TxBuilder, error) {
@@ -384,6 +428,7 @@ func (c *Client) build(tx Tx, pub cryptotypes.PubKey, seq uint64) (client.TxBuil
 	b.SetGasLimit(tx.GasLimit)
 	b.SetFeeAmount(tx.Fee)
 	b.SetMemo(tx.Memo)
+	b.SetTimeoutHeight(tx.TimeoutHeight)
 	// The simulation expects an empty signature with the pubkey.
 	// SIGN_MODE_DIRECT needs the signer info before it makes the sign bytes.
 	err := b.SetSignatures(signing.SignatureV2{
@@ -441,21 +486,41 @@ func (c *Client) Sign(ctx context.Context, tx Tx, priv cryptotypes.PrivKey, chai
 // ErrTxFailed wraps a tx that CheckTx rejected, or that failed in a block.
 var ErrTxFailed = errors.New("tx failed")
 
+// ErrBroadcastUnknown wraps a broadcast that failed, or that got an incorrect
+// reply. The node can have the tx, or not.
+var ErrBroadcastUnknown = errors.New("broadcast result unknown")
+
+// txHash is the hash that the chain uses for a tx: the SHA-256 of the tx
+// bytes, as uppercase hex. The claimer computes it locally. Thus, it does not
+// trust the node.
+func txHash(txBytes []byte) string {
+	sum := sha256.Sum256(txBytes)
+	return strings.ToUpper(hex.EncodeToString(sum[:]))
+}
+
 // Broadcast sends a signed tx in sync mode. After the tx passes CheckTx,
-// Broadcast returns its hash.
+// Broadcast returns its hash. Broadcast computes the hash locally. If the call
+// fails, or the node sends no tx response or a different hash, Broadcast
+// returns the local hash and ErrBroadcastUnknown. The caller must then look
+// for the tx before it sends another.
 func (c *Client) Broadcast(ctx context.Context, txBytes []byte) (string, error) {
+	local := txHash(txBytes)
 	res, err := c.tx.BroadcastTx(ctx, &txtypes.BroadcastTxRequest{TxBytes: txBytes, Mode: txtypes.BroadcastMode_BROADCAST_MODE_SYNC})
 	if err != nil {
-		return "", fmt.Errorf("broadcast: %w", err)
+		// For example, a timeout can occur after the node gets the tx.
+		return local, fmt.Errorf("%w: tx %s: %w", ErrBroadcastUnknown, local, err)
 	}
 	r := res.TxResponse
 	if r == nil {
-		return "", errors.New("broadcast: node returned no tx response")
+		return local, fmt.Errorf("%w: node returned no tx response for tx %s", ErrBroadcastUnknown, local)
+	}
+	if r.TxHash != local {
+		return local, fmt.Errorf("%w: node returned tx hash %q, want %q", ErrBroadcastUnknown, r.TxHash, local)
 	}
 	if r.Code != 0 {
-		return r.TxHash, fmt.Errorf("%w: checktx code %d (%s): %s", ErrTxFailed, r.Code, r.Codespace, r.RawLog)
+		return local, fmt.Errorf("%w: checktx code %d (%s): %s", ErrTxFailed, r.Code, r.Codespace, r.RawLog)
 	}
-	return r.TxHash, nil
+	return local, nil
 }
 
 // WaitTx polls until hash is in a block or ctx ends.
@@ -466,6 +531,11 @@ func (c *Client) WaitTx(ctx context.Context, hash string) (*sdk.TxResponse, erro
 		res, err := c.tx.GetTx(ctx, &txtypes.GetTxRequest{Hash: hash})
 		if err == nil && res.TxResponse != nil {
 			r := res.TxResponse
+			if r.TxHash != hash {
+				// A reply for another hash is not a result for this tx. Return
+				// nil, so the caller looks again later.
+				return nil, fmt.Errorf("get tx %s: node returned tx hash %q", hash, r.TxHash)
+			}
 			if r.Code != 0 {
 				return r, fmt.Errorf("%w: code %d (%s): %s", ErrTxFailed, r.Code, r.Codespace, r.RawLog)
 			}

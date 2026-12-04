@@ -95,6 +95,22 @@ func TestPlaintextRemote(t *testing.T) {
 	}
 }
 
+func TestListenLocal(t *testing.T) {
+	for listen, want := range map[string]bool{
+		"127.0.0.1:9657": true,
+		"[::1]:9657":     true,
+		"localhost:9657": true,
+		":9657":          false,
+		"0.0.0.0:9657":   false,
+		"10.0.0.5:9657":  false,
+	} {
+		c := Config{Listen: listen}
+		if got := c.ListenLocal(); got != want {
+			t.Errorf("%s: ListenLocal() = %v, want %v", listen, got, want)
+		}
+	}
+}
+
 func TestSecretsFile(t *testing.T) {
 	body := strings.Replace(minimal, `"op://sovr/validator/mnemonic"`, `"file://validator1"`, 1) +
 		"[secrets_file]\npath = \"/run/secrets/mnemonics.toml\"\n"

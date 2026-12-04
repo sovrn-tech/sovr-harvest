@@ -145,11 +145,27 @@ func (c *Config) PlaintextRemote() bool {
 	if err != nil {
 		host = ep
 	}
+	return !isLoopbackHost(host)
+}
+
+// ListenLocal reports if listen_address accepts connections only from this
+// host. An empty host, for example ":9657", listens on every interface and is
+// not local.
+func (c *Config) ListenLocal() bool {
+	host, _, err := net.SplitHostPort(c.Listen)
+	if err != nil {
+		host = c.Listen
+	}
+	return isLoopbackHost(host)
+}
+
+// isLoopbackHost reports if host is "localhost" or a loopback address.
+func isLoopbackHost(host string) bool {
 	if host == "localhost" {
-		return false
+		return true
 	}
 	ip := net.ParseIP(host)
-	return ip == nil || !ip.IsLoopback()
+	return ip != nil && ip.IsLoopback()
 }
 
 func (v Validator) MinClaimInt() math.Int { return math.NewInt(v.MinClaim) }

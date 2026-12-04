@@ -63,7 +63,7 @@ let
         ../internal
       ];
     };
-    vendorHash = "sha256-iGpSClmNCE2IK2o8H+BbT89tecZGltjaFqaF1kcrPv4=";
+    vendorHash = "sha256-6HPWI7p7Du0lYBzwzv9NJzc+Zxwj1sqE7h2PD88sfSI=";
     # Without subPackages, buildGoModule runs dirname once for each .go file
     # in the vendor directory to find the packages. That takes approximately
     # 16 seconds for each phase. "./..." does not include the vendor directory.

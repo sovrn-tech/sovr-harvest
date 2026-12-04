@@ -91,3 +91,17 @@ tests:
             exp_annotations: {summary: "b: 2 restake attempts in a row failed; see sovr_harvest_restake_attempts_total by result"}
           - exp_labels: {validator: d}
             exp_annotations: {summary: "d: 3 restake attempts in a row failed; see sovr_harvest_restake_attempts_total by result"}
+  # Validator a has the operator as its withdraw address. Validator b has a
+  # different withdraw address. The alert fires only for b.
+  - interval: 5m
+    input_series:
+      - series: sovr_harvest_withdraw_address_matches_operator{validator="a"}
+        values: 1x30
+      - series: sovr_harvest_withdraw_address_matches_operator{validator="b"}
+        values: 0x30
+    alert_rule_test:
+      - eval_time: 90m
+        alertname: SovrHarvestWithdrawAddressChanged
+        exp_alerts:
+          - exp_labels: {validator: b}
+            exp_annotations: {summary: "b: rewards go to a withdraw address that is not the operator account"}

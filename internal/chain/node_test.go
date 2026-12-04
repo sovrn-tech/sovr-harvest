@@ -2,6 +2,7 @@ package chain
 
 import (
 	"context"
+	"errors"
 	"net"
 	"reflect"
 	"testing"
@@ -22,7 +23,9 @@ import (
 	distrtypes "github.com/cosmos/cosmos-sdk/x/distribution/types"
 	stakingtypes "github.com/cosmos/cosmos-sdk/x/staking/types"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/encoding"
+	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 )
 
@@ -503,8 +506,9 @@ func (s broadcastServer) BroadcastTx(context.Context, *txtypes.BroadcastTxReques
 	return &txtypes.BroadcastTxResponse{TxResponse: &sdk.TxResponse{TxHash: s.hash}}, nil
 }
 
-// TestBroadcastVerifiesHash checks that the claimer rejects a tx hash that is
-// not the local hash of the tx bytes.
+// TestBroadcastVerifiesHash checks that a tx hash that is not the local hash
+// of the tx bytes is an error. The node can still have the tx. Thus, Broadcast
+// also returns the local hash.
 func TestBroadcastVerifiesHash(t *testing.T) {
 	txBytes := []byte("signed tx")
 	want := txHash(txBytes)
@@ -524,8 +528,8 @@ func TestBroadcastVerifiesHash(t *testing.T) {
 			switch {
 			case tc.ok && (err != nil || got != want):
 				t.Fatalf("Broadcast = %q, %v; want %q", got, err, want)
-			case !tc.ok && err == nil:
-				t.Fatalf("Broadcast = %q, want error", got)
+			case !tc.ok && (!errors.Is(err, ErrBroadcastUnknown) || got != want):
+				t.Fatalf("Broadcast = %q, %v; want %q and ErrBroadcastUnknown", got, err, want)
 			}
 		})
 	}
@@ -596,5 +600,27 @@ func TestWithdrawAddressTimeout(t *testing.T) {
 	}
 	if ctx.Err() != nil {
 		t.Fatalf("parent context expired: %v", ctx.Err())
+	}
+}
+
+// failingBroadcastServer returns an error for each broadcast.
+type failingBroadcastServer struct {
+	txtypes.UnimplementedServiceServer
+}
+
+func (failingBroadcastServer) BroadcastTx(context.Context, *txtypes.BroadcastTxRequest) (*txtypes.BroadcastTxResponse, error) {
+	return nil, status.Error(codes.Unavailable, "connection reset")
+}
+
+// TestBroadcastTransportErrorIsUnknown checks that a failed broadcast call
+// returns the local hash. The node can have the tx.
+func TestBroadcastTransportErrorIsUnknown(t *testing.T) {
+	txBytes := []byte("signed tx")
+	c := fakeNode(t, func(srv *grpc.Server) {
+		txtypes.RegisterServiceServer(srv, &failingBroadcastServer{})
+	})
+	got, err := c.Broadcast(context.Background(), txBytes)
+	if got != txHash(txBytes) || !errors.Is(err, ErrBroadcastUnknown) || status.Code(err) != codes.Unavailable {
+		t.Fatalf("Broadcast = %q, %v; want the local hash, ErrBroadcastUnknown, and Unavailable", got, err)
 	}
 }

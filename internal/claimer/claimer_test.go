@@ -41,11 +41,13 @@ type fakeChain struct {
 	simPub    cryptotypes.PubKey
 	simErr    error
 	signErr   error
-	txErr     error  // WaitTx finds no tx
-	txFailed  bool   // WaitTx finds the tx, which failed
-	panicMsg  string // Snapshot panics with this message
-	waits     int
-	calls     []string
+	txErr     error // WaitTx finds no tx
+	// broadcastErr is the error of Broadcast, which also returns the hash.
+	broadcastErr error
+	txFailed     bool   // WaitTx finds the tx, which failed
+	panicMsg     string // Snapshot panics with this message
+	waits        int
+	calls        []string
 	// withdrawQueries records, for each snapshot, if the claimer asked for
 	// the withdraw address.
 	withdrawQueries []bool
@@ -78,7 +80,7 @@ func (f *fakeChain) Sign(_ context.Context, tx chain.Tx, _ cryptotypes.PrivKey, 
 }
 func (f *fakeChain) Broadcast(context.Context, []byte) (string, error) {
 	f.broadcast++
-	return "ABCD", nil
+	return "ABCD", f.broadcastErr
 }
 func (f *fakeChain) WaitTx(context.Context, string) (*sdk.TxResponse, error) {
 	f.waits++
@@ -604,6 +606,73 @@ func TestNoRetryWhileUnconfirmed(t *testing.T) {
 		if f.attempts("failed") != 0 {
 			t.Fatalf("mode %d: pending tx counted as failed", mode)
 		}
+	}
+}
+
+// TestUnknownBroadcastIsTracked covers a node that accepts a tx, but sends an
+// incorrect reply to the broadcast. The claimer reports the error, sends no
+// second tx, and records the result of the first tx.
+func TestUnknownBroadcastIsTracked(t *testing.T) {
+	for _, mode := range []Mode{ModeScheduled, ModeForce} {
+		f := newFixture(t)
+		ctx := context.Background()
+		val := f.cl.cfg.Validators[0].OperatorAddress
+		f.chain.broadcastErr = chain.ErrBroadcastUnknown
+		f.chain.txErr = context.DeadlineExceeded
+
+		if err := f.cl.Poll(ctx, mode); !errors.Is(err, chain.ErrBroadcastUnknown) {
+			t.Fatalf("mode %d: err = %v, want ErrBroadcastUnknown", mode, err)
+		}
+		if f.cl.unconfirmed[val] == nil {
+			t.Fatalf("mode %d: tx not remembered", mode)
+		}
+		if got := testutil.ToFloat64(f.m.Errors.WithLabelValues(val, "broadcast")); got != 1 {
+			t.Fatalf("mode %d: errors{stage=broadcast} = %v, want 1", mode, got)
+		}
+
+		f.now = f.now.Add(10 * time.Minute)
+		if err := f.cl.Poll(ctx, mode); err != nil {
+			t.Fatal(err)
+		}
+		if f.chain.broadcast != 1 {
+			t.Fatalf("mode %d: broadcast %d txs while the first was unknown, want 1", mode, f.chain.broadcast)
+		}
+
+		f.chain.txErr = nil
+		f.now = f.now.Add(time.Minute)
+		if err := f.cl.Poll(ctx, ModeScheduled); err != nil {
+			t.Fatal(err)
+		}
+		st := f.cl.claims.sched[val]
+		if f.cl.unconfirmed[val] != nil || st.failures != 0 || f.attempts("success") != 1 || f.attempts("failed") != 0 {
+			t.Fatalf("mode %d: unconfirmed=%v failures=%d success=%v failed=%v", mode,
+				f.cl.unconfirmed[val], st.failures, f.attempts("success"), f.attempts("failed"))
+		}
+		if got := testutil.ToFloat64(f.m.FeesPaid.WithLabelValues(val)); got != 600 {
+			t.Fatalf("mode %d: fees paid = %v, want 600", mode, got)
+		}
+		if !st.next.Equal(f.now.Add(24 * time.Hour)) {
+			t.Fatalf("mode %d: next = %v, want claim_interval from now", mode, st.next.Sub(f.now))
+		}
+	}
+}
+
+// TestUnknownBroadcastNotFoundFailsOnce checks that a tx with an unknown
+// broadcast result, which never gets into a block, counts as one failure.
+func TestUnknownBroadcastNotFoundFailsOnce(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	val := f.cl.cfg.Validators[0].OperatorAddress
+	f.chain.broadcastErr = chain.ErrBroadcastUnknown
+	f.chain.txErr = context.DeadlineExceeded
+	_ = f.cl.Poll(ctx, ModeScheduled)
+
+	f.now = f.now.Add(lateGiveUp)
+	if err := f.cl.Poll(ctx, ModeScheduled); err == nil {
+		t.Fatal("giving up not reported as an error")
+	}
+	if st := f.cl.claims.sched[val]; st.failures != 1 || f.attempts("failed") != 1 {
+		t.Fatalf("failures=%d failed=%v, want 1 and 1", st.failures, f.attempts("failed"))
 	}
 }
 

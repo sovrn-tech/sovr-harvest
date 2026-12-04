@@ -58,6 +58,10 @@ validator:
    sequence. If the tx gets into a block, the claimer records a successful
    claim. If not, the claimer records one failure and tries the claim again
    after the backoff.
+   If the broadcast call fails (for example, a timeout), or the node sends an
+   incorrect reply (no tx response, or a different tx hash), the claimer
+   reports a `broadcast` error. The node can still have the tx. Thus, the claimer looks for the local tx hash in
+   the same way.
 
 After a failure, the claimer waits before it tries again. This backoff starts
 at 5m and doubles after each failure, up to 6h.
@@ -443,7 +447,7 @@ is stuck. All amounts are in usovr.
 | `sovr_harvest_authz_grant_expiry_timestamp_seconds` | validator, msg_type | Grant expiry. `+Inf` means no expiry. `0` means no grant |
 | `sovr_harvest_claimed_usovr_total` | validator, source | Rewards that this process claimed, from tx events |
 | `sovr_harvest_fees_paid_usovr_total` | validator | Fees that this process paid |
-| `sovr_harvest_claim_attempts_total` | validator, result | `success`, `failed` (a simulate, secret, sign, broadcast, or confirm error), `below_threshold`, `fee_too_high`, `insufficient_balance`, `no_grant`, `dry_run` |
+| `sovr_harvest_claim_attempts_total` | validator, result | `success`, `failed` (a simulate, secret, sign, broadcast, or confirm error; after an unknown broadcast result, the claimer counts the attempt only when it knows the result), `below_threshold`, `fee_too_high`, `insufficient_balance`, `no_grant`, `dry_run` |
 | `sovr_harvest_claim_consecutive_failures` | validator | Number of failed claim attempts in a row. A success or a skip sets it to 0 |
 | `sovr_harvest_last_claim_timestamp_seconds` | validator | Time of the last confirmed claim |
 | `sovr_harvest_next_claim_timestamp_seconds` | validator | Earliest time for the next claim |

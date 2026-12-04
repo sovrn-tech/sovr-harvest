@@ -25,6 +25,8 @@ groups:
         # Two failures in a row. Thus, one temporary failure does not page if the
         # 5m retry is successful. This alert covers all failures: secret fetch,
         # wrong mnemonic, simulate, fee limits, missing grant, broadcast, confirm.
+        # After an unknown broadcast result, the failure counts only when the tx
+        # fails or the claimer stops the search for it.
         expr: sovr_harvest_claim_consecutive_failures >= 2
         annotations:
           summary: "{{ $labels.validator }}: {{ $value }} claim attempts in a row failed; see sovr_harvest_errors_total by stage"

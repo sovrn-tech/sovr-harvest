@@ -486,6 +486,10 @@ func (c *Client) Sign(ctx context.Context, tx Tx, priv cryptotypes.PrivKey, chai
 // ErrTxFailed wraps a tx that CheckTx rejected, or that failed in a block.
 var ErrTxFailed = errors.New("tx failed")
 
+// ErrBroadcastUnknown wraps a broadcast that failed, or that got an incorrect
+// reply. The node can have the tx, or not.
+var ErrBroadcastUnknown = errors.New("broadcast result unknown")
+
 // txHash is the hash that the chain uses for a tx: the SHA-256 of the tx
 // bytes, as uppercase hex. The claimer computes it locally. Thus, it does not
 // trust the node.
@@ -495,20 +499,23 @@ func txHash(txBytes []byte) string {
 }
 
 // Broadcast sends a signed tx in sync mode. After the tx passes CheckTx,
-// Broadcast returns its hash. Broadcast computes the hash locally and returns
-// an error if the node reports a different hash.
+// Broadcast returns its hash. Broadcast computes the hash locally. If the call
+// fails, or the node sends no tx response or a different hash, Broadcast
+// returns the local hash and ErrBroadcastUnknown. The caller must then look
+// for the tx before it sends another.
 func (c *Client) Broadcast(ctx context.Context, txBytes []byte) (string, error) {
 	local := txHash(txBytes)
 	res, err := c.tx.BroadcastTx(ctx, &txtypes.BroadcastTxRequest{TxBytes: txBytes, Mode: txtypes.BroadcastMode_BROADCAST_MODE_SYNC})
 	if err != nil {
-		return "", fmt.Errorf("broadcast: %w", err)
+		// For example, a timeout can occur after the node gets the tx.
+		return local, fmt.Errorf("%w: tx %s: %w", ErrBroadcastUnknown, local, err)
 	}
 	r := res.TxResponse
 	if r == nil {
-		return "", errors.New("broadcast: node returned no tx response")
+		return local, fmt.Errorf("%w: node returned no tx response for tx %s", ErrBroadcastUnknown, local)
 	}
 	if r.TxHash != local {
-		return "", fmt.Errorf("broadcast: node returned tx hash %q, want %q", r.TxHash, local)
+		return local, fmt.Errorf("%w: node returned tx hash %q, want %q", ErrBroadcastUnknown, r.TxHash, local)
 	}
 	if r.Code != 0 {
 		return local, fmt.Errorf("%w: checktx code %d (%s): %s", ErrTxFailed, r.Code, r.Codespace, r.RawLog)

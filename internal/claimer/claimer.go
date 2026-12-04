@@ -92,8 +92,8 @@ type Claimer struct {
 	claims   *action
 	restakes *action
 	// unconfirmed holds, for each validator, a tx that the claimer broadcast,
-	// but that was not in a block before tx_timeout. It can still get into a
-	// block. Thus, the claimer sends no new tx for that validator until it
+	// but that was not in a block before tx_timeout, or for which the result
+	// of the broadcast is unknown. It can still get into a block. Thus, the claimer sends no new tx for that validator until it
 	// finds this tx or stops the search. A new tx would use the same sequence,
 	// and only one of the two txs could get into a block.
 	unconfirmed map[string]*sentTx
@@ -292,6 +292,10 @@ func (c *Claimer) run(ctx context.Context, a *action, v config.Validator, s *cha
 		// manually, and the rewards are then less than min_claim.
 		c.setFailures(a, val, 0)
 		return false, nil
+	case errors.Is(err, chain.ErrBroadcastUnknown):
+		// The result of the tx is not known yet. resolveUnconfirmed records it.
+		// A backoff here would count one failed tx two times.
+		return true, err
 	default:
 		c.backOff(a, val)
 		return true, err
@@ -687,7 +691,14 @@ func (c *Claimer) send(ctx context.Context, a *action, v config.Validator, s *ch
 	}
 
 	hash, err := c.chain.Broadcast(ctx, txBytes)
-	if err != nil {
+	switch {
+	case errors.Is(err, chain.ErrBroadcastUnknown):
+		// The node can have the tx. Track it as an unconfirmed tx, so that a
+		// later poll records its one result. Thus, do not count an attempt here.
+		c.unconfirmed[val] = &sentTx{a: a, hash: hash, fee: feeAmt, value: value, sent: c.now()}
+		c.m.Errors.WithLabelValues(val, "broadcast").Inc()
+		return err
+	case err != nil:
 		return fail("broadcast", err)
 	}
 	log = log.With("tx", hash)
@@ -750,7 +761,7 @@ func (c *Claimer) recordRestake(val string, _ *sdk.TxResponse, amount math.Int) 
 	return nil
 }
 
-// resolveUnconfirmed looks for a tx whose confirmation timed out. When the
+// resolveUnconfirmed looks for a tx in c.unconfirmed. When the
 // result is known, it records the result. The result is a success if the tx
 // is in a block and did not fail. The result is a failure if the tx failed,
 // or if lateGiveUp passed and the tx was not found. For a failure,

@@ -233,7 +233,7 @@ func TestClaimThenWaitForInterval(t *testing.T) {
 		t.Fatalf("fee = %s, want 600", got)
 	}
 	val := f.cl.cfg.Validators[0].OperatorAddress
-	if got := testutil.ToFloat64(f.m.Claimed.WithLabelValues(val, SourceCommission)); got != 1_200_000 {
+	if got := testutil.ToFloat64(f.m.Claimed.WithLabelValues(val, metrics.SourceCommission)); got != 1_200_000 {
 		t.Fatalf("claimed commission metric = %v", got)
 	}
 
@@ -571,7 +571,7 @@ func TestLateConfirmationCounts(t *testing.T) {
 	if !st.next.Equal(f.now.Add(24 * time.Hour)) {
 		t.Fatalf("next = %v, want claim_interval from now", st.next.Sub(f.now))
 	}
-	if got := testutil.ToFloat64(f.m.Claimed.WithLabelValues(val, SourceCommission)); got != 1_200_000 {
+	if got := testutil.ToFloat64(f.m.Claimed.WithLabelValues(val, metrics.SourceCommission)); got != 1_200_000 {
 		t.Fatalf("claimed commission = %v", got)
 	}
 	if f.chain.broadcast != 1 {
@@ -1115,7 +1115,7 @@ func TestRestakeLateConfirmation(t *testing.T) {
 	if got := testutil.ToFloat64(f.m.Restaked.WithLabelValues(val)); got != 5_999_400 {
 		t.Fatalf("restaked = %v", got)
 	}
-	if got := testutil.ToFloat64(f.m.Claimed.WithLabelValues(val, SourceCommission)); got != 0 {
+	if got := testutil.ToFloat64(f.m.Claimed.WithLabelValues(val, metrics.SourceCommission)); got != 0 {
 		t.Fatalf("late restake recorded as a claim of %v", got)
 	}
 	if f.restakeAttempts("success") != 1 || f.attempts("success") != 0 || f.chain.broadcast != 1 {
@@ -1223,7 +1223,7 @@ func TestConfirmLogKeys(t *testing.T) {
 		t.Fatal(err)
 	}
 	for msg, keys := range map[string][]string{
-		"claim confirmed":   {"pending", "next_claim", SourceCommission, SourceSelfDelegation},
+		"claim confirmed":   {"pending", "next_claim", metrics.SourceCommission, metrics.SourceSelfDelegation},
 		"restake confirmed": {"amount", "next_restake"},
 	} {
 		rec := confirmLine(msg)

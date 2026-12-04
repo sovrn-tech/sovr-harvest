@@ -4,6 +4,7 @@ package metrics
 import (
 	"math/big"
 	"strings"
+	"time"
 
 	"cosmossdk.io/math"
 	"github.com/prometheus/client_golang/prometheus"
@@ -37,6 +38,24 @@ const (
 	StageBroadcast       = "broadcast"
 	StageConfirm         = "confirm"
 	StagePanic           = "panic"
+)
+
+// The values of the source label.
+const (
+	SourceCommission     = "commission"
+	SourceSelfDelegation = "self_delegation"
+)
+
+// The values of the result label of polls_total and secret_fetch_total. Only
+// RecordPoll and RecordSecretFetch set them.
+const (
+	outcomeOK    = "ok"
+	outcomeError = "error"
+)
+
+var (
+	sources  = []string{SourceCommission, SourceSelfDelegation}
+	outcomes = []string{outcomeOK, outcomeError}
 )
 
 // All label values. With these lists, each series starts at zero before its
@@ -96,6 +115,8 @@ type Metrics struct {
 	SecretTime  prometheus.Histogram
 }
 
+// New returns the metrics, registered in a new registry. It sets build_info and
+// makes the series that have no validator label.
 func New(version, chainID string) *Metrics {
 	v := []string{"validator"}
 	m := &Metrics{
@@ -105,7 +126,7 @@ func New(version, chainID string) *Metrics {
 		ChainHeight: prometheus.NewGauge(prometheus.GaugeOpts{Namespace: ns, Name: "chain_height",
 			Help: "Latest block height that the last poll saw."}),
 		PendingRewards: prometheus.NewGaugeVec(prometheus.GaugeOpts{Namespace: ns, Name: "pending_usovr",
-			Help: "Rewards that you can withdraw now, by source (commission, self_delegation)."}, []string{"validator", "source"}),
+			Help: "Rewards that you can withdraw now, by source (" + strings.Join(sources, ", ") + ")."}, []string{"validator", "source"}),
 		ClaimableRewards: prometheus.NewGaugeVec(prometheus.GaugeOpts{Namespace: ns, Name: "claimable_usovr",
 			Help: "Pending rewards from the sources that this validator claims. A claim is due when this value gets to min_claim."}, v),
 		MinClaim: prometheus.NewGaugeVec(prometheus.GaugeOpts{Namespace: ns, Name: "min_claim_usovr",
@@ -158,7 +179,7 @@ func New(version, chainID string) *Metrics {
 		NextRestake: prometheus.NewGaugeVec(prometheus.GaugeOpts{Namespace: ns, Name: "next_restake_timestamp_seconds",
 			Help: "Earliest time that the claimer can send the next restake."}, v),
 		Polls: prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: ns, Name: "polls_total",
-			Help: "Poll cycles by result (ok, error)."}, []string{"result"}),
+			Help: "Poll cycles by result (" + strings.Join(outcomes, ", ") + ")."}, []string{"result"}),
 		LastPoll: prometheus.NewGauge(prometheus.GaugeOpts{Namespace: ns, Name: "last_poll_timestamp_seconds",
 			Help: "Time of the last poll cycle."}),
 		LastPollOK: prometheus.NewGauge(prometheus.GaugeOpts{Namespace: ns, Name: "last_successful_poll_timestamp_seconds",
@@ -166,7 +187,7 @@ func New(version, chainID string) *Metrics {
 		Errors: prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: ns, Name: "errors_total",
 			Help: "Errors by stage: " + strings.Join(ErrorStages, ", ") + "."}, []string{"validator", "stage"}),
 		SecretFetch: prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: ns, Name: "secret_fetch_total",
-			Help: "1Password secret fetches by result (ok, error)."}, []string{"result"}),
+			Help: "1Password secret fetches by result (" + strings.Join(outcomes, ", ") + ")."}, []string{"result"}),
 		SecretTime: prometheus.NewHistogram(prometheus.HistogramOpts{Namespace: ns, Name: "secret_fetch_duration_seconds",
 			Help: "Time to get a secret from 1Password.", Buckets: []float64{.25, .5, 1, 2, 5, 10, 30}}),
 	}
@@ -180,15 +201,38 @@ func New(version, chainID string) *Metrics {
 		m.SecretFetch, m.SecretTime,
 	)
 	m.BuildInfo.WithLabelValues(version, chainID).Set(1)
-	for _, r := range []string{"ok", "error"} {
+	for _, r := range outcomes {
 		m.Polls.WithLabelValues(r)
 		m.SecretFetch.WithLabelValues(r)
 	}
 	return m
 }
 
+// RecordPoll records one poll cycle that ended at the time at. err is the
+// joined error of all validators, or nil.
+func (m *Metrics) RecordPoll(at time.Time, err error) {
+	m.LastPoll.Set(float64(at.Unix()))
+	m.Polls.WithLabelValues(outcome(err)).Inc()
+	if err == nil {
+		m.LastPollOK.Set(float64(at.Unix()))
+	}
+}
+
+// RecordSecretFetch records one secret fetch, its duration, and its error.
+func (m *Metrics) RecordSecretFetch(took time.Duration, err error) {
+	m.SecretTime.Observe(took.Seconds())
+	m.SecretFetch.WithLabelValues(outcome(err)).Inc()
+}
+
+func outcome(err error) string {
+	if err != nil {
+		return outcomeError
+	}
+	return outcomeOK
+}
+
 // InitValidator makes the counter series of val, with the value zero.
-func (m *Metrics) InitValidator(val string, sources []string) {
+func (m *Metrics) InitValidator(val string) {
 	for _, r := range ClaimResults {
 		m.ClaimAttempts.WithLabelValues(val, r)
 	}
@@ -226,6 +270,7 @@ func Float(i math.Int) float64 {
 	return f
 }
 
+// Bool converts b to a gauge value: 1 for true, 0 for false.
 func Bool(b bool) float64 {
 	if b {
 		return 1

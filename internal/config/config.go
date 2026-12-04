@@ -108,7 +108,12 @@ func (v Validator) Reserve() math.Int {
 
 func (v Validator) MinRestakeInt() math.Int { return math.NewInt(v.MinRestake) }
 
+// WantCommission reports if a claim withdraws the commission. It is true if
+// claim_commission is not set.
 func (v Validator) WantCommission() bool { return v.ClaimCommission == nil || *v.ClaimCommission }
+
+// WantSelfDelegation reports if a claim withdraws the self-delegation
+// rewards. It is true if claim_self_delegation is not set.
 func (v Validator) WantSelfDelegation() bool {
 	return v.ClaimSelfDelegation == nil || *v.ClaimSelfDelegation
 }
@@ -174,6 +179,7 @@ func (v Validator) MinClaimInt() math.Int { return math.NewInt(v.MinClaim) }
 // "24h".
 type Duration struct{ time.Duration }
 
+// UnmarshalText reads a duration in the format of time.ParseDuration.
 func (d *Duration) UnmarshalText(b []byte) error {
 	v, err := time.ParseDuration(string(b))
 	if err != nil {
@@ -183,6 +189,10 @@ func (d *Duration) UnmarshalText(b []byte) error {
 	return nil
 }
 
+// Load reads the config file at path, sets the default of each key that is not
+// in the file, and validates the result. An unknown key is an error. Do not use
+// the Config if Load returns an error. Load also sets the global SOVR address
+// prefixes.
 func Load(path string) (*Config, error) {
 	sovr.Init()
 	c := &Config{

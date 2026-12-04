@@ -50,9 +50,6 @@ type Chain interface {
 }
 
 const (
-	SourceCommission     = "commission"
-	SourceSelfDelegation = "self_delegation"
-
 	retryBase = 5 * time.Minute
 	retryMax  = 6 * time.Hour
 
@@ -111,10 +108,17 @@ type action struct {
 	fees     *prometheus.CounterVec // validator
 	nextTime *prometheus.GaugeVec   // validator
 	sched    map[string]*schedule   // by validator
+	// plan decides if a tx of this action can go for v. It returns errSkip
+	// if there is nothing to send, or an error if the action cannot run.
+	plan func(v config.Validator, s *chain.Snapshot) (msgBuilder, error)
 	// record updates the metrics for a confirmed tx of this action. It
 	// returns the log attributes of the result, other than the value.
 	record func(val string, res *sdk.TxResponse, value math.Int) []any
 }
+
+// msgBuilder makes the msgs of a tx for a given fee, and returns the value
+// that the tx moves.
+type msgBuilder func(fee math.Int) ([]sdk.Msg, math.Int)
 
 type schedule struct {
 	next     time.Time // earliest time for the next tx
@@ -129,6 +133,9 @@ type sentTx struct {
 	sent  time.Time
 }
 
+// New returns a Claimer for the validators in cfg. All claims and restakes
+// are due immediately. New also makes the metric series of each validator, so
+// call it one time for each m.
 func New(cfg *config.Config, c Chain, s secret.Provider, m *metrics.Metrics, log *slog.Logger) *Claimer {
 	cl := &Claimer{
 		cfg: cfg, chain: c, secrets: s, m: m, log: log,
@@ -144,16 +151,16 @@ func New(cfg *config.Config, c Chain, s secret.Provider, m *metrics.Metrics, log
 	cl.claims = &action{
 		name: "claim", valueKey: "pending", interval: cfg.ClaimInterval.Duration,
 		attempts: m.ClaimAttempts, failures: m.ClaimFailures, fees: m.FeesPaid, nextTime: m.NextClaim,
-		sched: map[string]*schedule{}, record: cl.recordClaim,
+		sched: map[string]*schedule{}, plan: cl.claim, record: cl.recordClaim,
 	}
 	cl.restakes = &action{
 		name: "restake", valueKey: "amount", interval: cfg.RestakeInterval.Duration,
 		attempts: m.RestakeAttempts, failures: m.RestakeFailures, fees: m.RestakeFeesPaid, nextTime: m.NextRestake,
-		sched: map[string]*schedule{}, record: cl.recordRestake,
+		sched: map[string]*schedule{}, plan: cl.restake, record: cl.recordRestake,
 	}
 	for _, v := range cfg.Validators {
 		cl.claims.sched[v.OperatorAddress] = &schedule{}
-		m.InitValidator(v.OperatorAddress, []string{SourceCommission, SourceSelfDelegation})
+		m.InitValidator(v.OperatorAddress)
 		m.MinClaim.WithLabelValues(v.OperatorAddress).Set(float64(v.MinClaim))
 		if v.Restake {
 			cl.restakes.sched[v.OperatorAddress] = &schedule{}
@@ -203,15 +210,9 @@ func (c *Claimer) Poll(ctx context.Context, mode Mode) error {
 			errs = append(errs, fmt.Errorf("%s: %w", v.OperatorAddress, err))
 		}
 	}
-	now := c.now()
-	c.m.LastPoll.Set(float64(now.Unix()))
-	if len(errs) > 0 {
-		c.m.Polls.WithLabelValues("error").Inc()
-		return errors.Join(errs...)
-	}
-	c.m.Polls.WithLabelValues("ok").Inc()
-	c.m.LastPollOK.Set(float64(now.Unix()))
-	return nil
+	err := errors.Join(errs...)
+	c.m.RecordPoll(c.now(), err)
+	return err
 }
 
 func (c *Claimer) pollOne(ctx context.Context, v config.Validator, mode Mode) (err error) {
@@ -262,7 +263,7 @@ func (c *Claimer) pollOne(ctx context.Context, v config.Validator, mode Mode) (e
 	case c.unconfirmed[val] != nil:
 		return nil // not in a block yet
 	}
-	sent, err := c.run(ctx, c.claims, v, snap, mode, c.claim)
+	sent, err := c.run(ctx, c.claims, v, snap, mode)
 	if sent || !v.Restake {
 		return err
 	}
@@ -270,19 +271,21 @@ func (c *Claimer) pollOne(ctx context.Context, v config.Validator, mode Mode) (e
 	// claim would need a new snapshot and a second secret fetch. Also, the
 	// deadline of the validator has time for only one confirmation. Thus, the
 	// restake waits for a poll in which the claimer sends no claim.
-	_, err = c.run(ctx, c.restakes, v, snap, mode, c.restake)
+	_, err = c.run(ctx, c.restakes, v, snap, mode)
 	return err
 }
 
-// run calls send for a if a is due. It reports if send sent a tx or tried
-// to send one.
-func (c *Claimer) run(ctx context.Context, a *action, v config.Validator, s *chain.Snapshot, mode Mode,
-	send func(context.Context, config.Validator, *chain.Snapshot, bool) error) (bool, error) {
+// run plans and sends a tx of a if a is due. It reports if it sent a tx,
+// tried to send one, or found that a cannot run.
+func (c *Claimer) run(ctx context.Context, a *action, v config.Validator, s *chain.Snapshot, mode Mode) (bool, error) {
 	val := v.OperatorAddress
 	if mode == ModeScheduled && c.now().Before(a.sched[val].next) {
 		return false, nil
 	}
-	err := send(ctx, v, s, mode == ModeDryRun)
+	mk, err := a.plan(v, s)
+	if err == nil {
+		err = c.send(ctx, a, v, s, mode == ModeDryRun, mk)
+	}
 	switch {
 	case err == nil:
 		return true, nil
@@ -320,8 +323,8 @@ func (c *Claimer) setFailures(a *action, val string, n int) {
 func (c *Claimer) observe(v config.Validator, s *chain.Snapshot) {
 	val := v.OperatorAddress
 	c.m.ChainHeight.Set(float64(s.Height))
-	c.m.PendingRewards.WithLabelValues(val, SourceCommission).Set(metrics.Float(s.Commission))
-	c.m.PendingRewards.WithLabelValues(val, SourceSelfDelegation).Set(metrics.Float(s.SelfRewards))
+	c.m.PendingRewards.WithLabelValues(val, metrics.SourceCommission).Set(metrics.Float(s.Commission))
+	c.m.PendingRewards.WithLabelValues(val, metrics.SourceSelfDelegation).Set(metrics.Float(s.SelfRewards))
 	_, claimable := Plan(v, s)
 	c.m.ClaimableRewards.WithLabelValues(val).Set(metrics.Float(claimable))
 	c.m.OutstandingRewards.WithLabelValues(val).Set(metrics.Float(s.Outstanding))
@@ -417,20 +420,21 @@ func Plan(v config.Validator, s *chain.Snapshot) ([]sdk.Msg, math.Int) {
 	return msgs, total
 }
 
-func (c *Claimer) claim(ctx context.Context, v config.Validator, s *chain.Snapshot, dryRun bool) error {
+// claim is the plan of the claim action.
+func (c *Claimer) claim(v config.Validator, s *chain.Snapshot) (msgBuilder, error) {
 	msgs, total := Plan(v, s)
 	if len(msgs) == 0 || total.LT(v.MinClaimInt()) {
 		c.claims.attempts.WithLabelValues(v.OperatorAddress, metrics.ResultBelowThreshold).Inc()
 		c.log.Info("pending rewards below min_claim", "validator", v.OperatorAddress, "height", s.Height,
 			"pending", total.String(), "min_claim", v.MinClaim)
-		return errSkip
+		return nil, errSkip
 	}
-	return c.send(ctx, c.claims, v, s, dryRun, func(math.Int) ([]sdk.Msg, math.Int) { return msgs, total })
+	return func(math.Int) ([]sdk.Msg, math.Int) { return msgs, total }, nil
 }
 
-// restake delegates the spendable balance of the operator account, minus
-// restake_reserve, to the validator.
-func (c *Claimer) restake(ctx context.Context, v config.Validator, s *chain.Snapshot, dryRun bool) error {
+// restake is the plan of the restake action. The tx delegates the spendable
+// balance of the operator account, minus restake_reserve, to the validator.
+func (c *Claimer) restake(v config.Validator, s *chain.Snapshot) (msgBuilder, error) {
 	val := v.OperatorAddress
 	_, result, err := c.planRestake(v, s, math.NewInt(c.cfg.MaxFee))
 	switch result {
@@ -438,31 +442,31 @@ func (c *Claimer) restake(ctx context.Context, v config.Validator, s *chain.Snap
 	case metrics.ResultBelowThreshold, metrics.ResultValidatorNotBonded:
 		c.restakes.attempts.WithLabelValues(val, result).Inc()
 		c.log.Info("restake skipped", "validator", val, "height", s.Height, "result", result, "reason", err)
-		return errSkip
+		return nil, errSkip
 	case metrics.ResultNoGrant, metrics.ResultGrantLimit:
 		c.restakes.attempts.WithLabelValues(val, result).Inc()
 		c.m.Errors.WithLabelValues(val, metrics.StageGrant).Inc()
-		return err
+		return nil, err
 	case metrics.ResultFailed:
 		c.restakes.attempts.WithLabelValues(val, result).Inc()
 		c.m.Errors.WithLabelValues(val, metrics.StageQuery).Inc()
-		return err
+		return nil, err
 	case metrics.ResultWithdrawAddressMismatch:
 		c.restakes.attempts.WithLabelValues(val, result).Inc()
 		c.m.Errors.WithLabelValues(val, metrics.StageWithdrawAddress).Inc()
-		return err
+		return nil, err
 	default:
 		c.restakes.attempts.WithLabelValues(val, result).Inc()
-		return err
+		return nil, err
 	}
-	return c.send(ctx, c.restakes, v, s, dryRun, func(fee math.Int) ([]sdk.Msg, math.Int) {
+	return func(fee math.Int) ([]sdk.Msg, math.Int) {
 		amt := c.restakeAmount(v, s, fee)
 		return []sdk.Msg{&stakingtypes.MsgDelegate{
 			DelegatorAddress: s.Operator.Address.String(),
 			ValidatorAddress: val,
 			Amount:           sdk.NewCoin(c.cfg.Denom, amt),
 		}}, amt
-	})
+	}, nil
 }
 
 // planRestake returns the amount that a restake for v can delegate if its
@@ -576,9 +580,8 @@ func checkDelegateGrant(val, denom string, s *chain.Snapshot, deadline time.Time
 	return nil
 }
 
-// send sends one tx of a for v. mk makes the msgs for a given fee, and
-// returns the value that the tx moves. The claimer does not send a tx whose
-// fee is equal to or more than its value.
+// send sends one tx of a for v, with the msgs that mk makes. The claimer
+// does not send a tx whose fee is equal to or more than its value.
 //
 // send calls mk with max_fee for the simulation. After it knows the fee, it
 // calls mk again with the fee. Only the amounts in the msgs can change
@@ -588,7 +591,7 @@ func checkDelegateGrant(val, denom string, s *chain.Snapshot, deadline time.Time
 // All steps up to and including the fee checks use only public data. send
 // gets the mnemonic only after these checks pass.
 func (c *Claimer) send(ctx context.Context, a *action, v config.Validator, s *chain.Snapshot, dryRun bool,
-	mk func(fee math.Int) ([]sdk.Msg, math.Int)) error {
+	mk msgBuilder) error {
 	val := v.OperatorAddress
 	log := c.log.With("validator", val, "height", s.Height, "action", a.name)
 	skip := func(result, msg string, args ...any) error {
@@ -749,8 +752,8 @@ func (c *Claimer) recordClaim(val string, res *sdk.TxResponse, _ math.Int) []any
 	c.m.LastClaim.WithLabelValues(val).Set(float64(c.now().Unix()))
 	c.m.LastClaimGas.WithLabelValues(val).Set(float64(res.GasUsed))
 	return []any{
-		SourceCommission, claimed[SourceCommission].String(),
-		SourceSelfDelegation, claimed[SourceSelfDelegation].String(),
+		metrics.SourceCommission, claimed[metrics.SourceCommission].String(),
+		metrics.SourceSelfDelegation, claimed[metrics.SourceSelfDelegation].String(),
 	}
 }
 
@@ -785,12 +788,12 @@ func (c *Claimer) resolveUnconfirmed(ctx context.Context, val string) error {
 	case res == nil && c.now().Sub(u.sent) < lateGiveUp:
 		return nil
 	case res == nil:
-		log.Warn("giving up on unconfirmed tx", "sent", u.sent.Format(time.RFC3339))
-		return fail(fmt.Errorf("%s tx %s not found within %v: %w", a.name, u.hash, lateGiveUp, err))
+		return fail(fmt.Errorf("giving up on unconfirmed %s tx %s (%s %s, sent %s): not found within %v: %w",
+			a.name, u.hash, a.valueKey, u.value, u.sent.Format(time.RFC3339), lateGiveUp, err))
 	case err != nil:
 		a.fees.WithLabelValues(val).Add(metrics.Float(u.fee))
-		log.Warn("unconfirmed tx landed but failed", "err", err)
-		return fail(err)
+		return fail(fmt.Errorf("unconfirmed %s tx %s (%s %s) landed but failed: %w",
+			a.name, u.hash, a.valueKey, u.value, err))
 	}
 	delete(c.unconfirmed, val)
 	c.confirmed(a, val, res, u.fee, u.value, log, "unconfirmed "+a.name+" tx confirmed late")
@@ -800,12 +803,10 @@ func (c *Claimer) resolveUnconfirmed(ctx context.Context, val string) error {
 func (c *Claimer) loadKey(ctx context.Context, v config.Validator, want sdk.AccAddress) (*signer.Key, error) {
 	start := c.now()
 	mnemonic, err := c.secrets.Fetch(ctx, v.MnemonicRef)
-	c.m.SecretTime.Observe(c.now().Sub(start).Seconds())
+	c.m.RecordSecretFetch(c.now().Sub(start), err)
 	if err != nil {
-		c.m.SecretFetch.WithLabelValues("error").Inc()
 		return nil, err
 	}
-	c.m.SecretFetch.WithLabelValues("ok").Inc()
 	return signer.Derive(mnemonic, v.HDPath, want)
 }
 
@@ -813,16 +814,16 @@ func (c *Claimer) loadKey(ctx context.Context, v config.Validator, want sdk.AccA
 // amounts of a confirmed tx.
 func ClaimedFromEvents(res *sdk.TxResponse, denom string) map[string]math.Int {
 	out := map[string]math.Int{
-		SourceCommission:     math.ZeroInt(),
-		SourceSelfDelegation: math.ZeroInt(),
+		metrics.SourceCommission:     math.ZeroInt(),
+		metrics.SourceSelfDelegation: math.ZeroInt(),
 	}
 	for _, ev := range res.Events {
 		var src string
 		switch ev.Type {
 		case "withdraw_commission":
-			src = SourceCommission
+			src = metrics.SourceCommission
 		case "withdraw_rewards":
-			src = SourceSelfDelegation
+			src = metrics.SourceSelfDelegation
 		default:
 			continue
 		}

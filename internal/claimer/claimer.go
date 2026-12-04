@@ -93,9 +93,10 @@ type Claimer struct {
 	restakes *action
 	// unconfirmed holds, for each validator, a tx that the claimer broadcast,
 	// but that was not in a block before tx_timeout, or for which the result
-	// of the broadcast is unknown. It can still get into a block. Thus, the claimer sends no new tx for that validator until it
-	// finds this tx or stops the search. A new tx would use the same sequence,
-	// and only one of the two txs could get into a block.
+	// of the broadcast is unknown. It can still get into a block. Thus, the
+	// claimer sends no new tx for that validator until it finds this tx or
+	// stops the search. A new tx would use the same sequence, and only one of
+	// the two txs could get into a block.
 	unconfirmed map[string]*sentTx
 }
 
@@ -218,7 +219,7 @@ func (c *Claimer) pollOne(ctx context.Context, v config.Validator, mode Mode) (e
 	// and must not stop the polls for the other validators.
 	defer func() {
 		if r := recover(); r != nil {
-			c.m.Errors.WithLabelValues(v.OperatorAddress, "panic").Inc()
+			c.m.Errors.WithLabelValues(v.OperatorAddress, metrics.StagePanic).Inc()
 			c.log.Error("recovered from a panic in poll", "validator", v.OperatorAddress,
 				"panic", r, "stack", string(debug.Stack()))
 			err = fmt.Errorf("panic: %v", r)
@@ -246,11 +247,11 @@ func (c *Claimer) pollOne(ctx context.Context, v config.Validator, mode Mode) (e
 	// the operator must see a change. The query error does not stop a claim.
 	snap, err := c.chain.Snapshot(ctx, valoper, c.cfg.Denom, v.Grantee(), true)
 	if err != nil {
-		c.m.Errors.WithLabelValues(val, "query").Inc()
+		c.m.Errors.WithLabelValues(val, metrics.StageQuery).Inc()
 		return errors.Join(lateErr, err)
 	}
 	if snap.ChainID != c.cfg.ChainID {
-		c.m.Errors.WithLabelValues(val, "query").Inc()
+		c.m.Errors.WithLabelValues(val, metrics.StageQuery).Inc()
 		return errors.Join(lateErr, fmt.Errorf("node is on chain %q, config expects %q", snap.ChainID, c.cfg.ChainID))
 	}
 	c.observe(v, snap)
@@ -356,7 +357,7 @@ func (c *Claimer) observe(v config.Validator, s *chain.Snapshot) {
 	c.observeNext(c.claims, val)
 	if v.Restake {
 		amt, result, _ := c.planRestake(v, s, math.NewInt(c.cfg.MaxFee))
-		if result != "" && result != "below_threshold" {
+		if result != "" && result != metrics.ResultBelowThreshold {
 			amt = math.ZeroInt()
 		}
 		c.m.Restakeable.WithLabelValues(val).Set(metrics.Float(math.MaxInt(amt, math.ZeroInt())))
@@ -419,7 +420,7 @@ func Plan(v config.Validator, s *chain.Snapshot) ([]sdk.Msg, math.Int) {
 func (c *Claimer) claim(ctx context.Context, v config.Validator, s *chain.Snapshot, dryRun bool) error {
 	msgs, total := Plan(v, s)
 	if len(msgs) == 0 || total.LT(v.MinClaimInt()) {
-		c.claims.attempts.WithLabelValues(v.OperatorAddress, "below_threshold").Inc()
+		c.claims.attempts.WithLabelValues(v.OperatorAddress, metrics.ResultBelowThreshold).Inc()
 		c.log.Info("pending rewards below min_claim", "validator", v.OperatorAddress, "height", s.Height,
 			"pending", total.String(), "min_claim", v.MinClaim)
 		return errSkip
@@ -434,21 +435,21 @@ func (c *Claimer) restake(ctx context.Context, v config.Validator, s *chain.Snap
 	_, result, err := c.planRestake(v, s, math.NewInt(c.cfg.MaxFee))
 	switch result {
 	case "":
-	case "below_threshold", "validator_not_bonded":
+	case metrics.ResultBelowThreshold, metrics.ResultValidatorNotBonded:
 		c.restakes.attempts.WithLabelValues(val, result).Inc()
 		c.log.Info("restake skipped", "validator", val, "height", s.Height, "result", result, "reason", err)
 		return errSkip
-	case "no_grant", "grant_limit":
+	case metrics.ResultNoGrant, metrics.ResultGrantLimit:
 		c.restakes.attempts.WithLabelValues(val, result).Inc()
-		c.m.Errors.WithLabelValues(val, "grant").Inc()
+		c.m.Errors.WithLabelValues(val, metrics.StageGrant).Inc()
 		return err
-	case "failed":
+	case metrics.ResultFailed:
 		c.restakes.attempts.WithLabelValues(val, result).Inc()
-		c.m.Errors.WithLabelValues(val, "query").Inc()
+		c.m.Errors.WithLabelValues(val, metrics.StageQuery).Inc()
 		return err
-	case "withdraw_address_mismatch":
+	case metrics.ResultWithdrawAddressMismatch:
 		c.restakes.attempts.WithLabelValues(val, result).Inc()
-		c.m.Errors.WithLabelValues(val, "withdraw_address").Inc()
+		c.m.Errors.WithLabelValues(val, metrics.StageWithdrawAddress).Inc()
 		return err
 	default:
 		c.restakes.attempts.WithLabelValues(val, result).Inc()
@@ -478,30 +479,30 @@ func (c *Claimer) planRestake(v config.Validator, s *chain.Snapshot, fee math.In
 	val := v.OperatorAddress
 	zero := math.ZeroInt()
 	if s.WithdrawAddressErr != nil {
-		return zero, "failed", s.WithdrawAddressErr
+		return zero, metrics.ResultFailed, s.WithdrawAddressErr
 	}
 	if s.WithdrawAddress == nil || !s.WithdrawAddress.Equals(s.Operator.Address) {
 		// The rewards do not go to the operator account, or the snapshot
 		// does not have the withdraw address. A restake would delegate
 		// funds that are not rewards.
-		return zero, "withdraw_address_mismatch", fmt.Errorf("withdraw address of %s is %s; restake needs the rewards in the operator account",
+		return zero, metrics.ResultWithdrawAddressMismatch, fmt.Errorf("withdraw address of %s is %s; restake needs the rewards in the operator account",
 			s.Operator.Address, s.WithdrawAddress)
 	}
 	if !s.Bonded || s.Jailed {
-		return zero, "validator_not_bonded", errors.New("validator is not bonded or is jailed")
+		return zero, metrics.ResultValidatorNotBonded, errors.New("validator is not bonded or is jailed")
 	}
 	if s.Grantee != nil {
 		if err := checkDelegateGrant(val, c.cfg.Denom, s, s.BlockTime.Add(c.cfg.TxTimeout.Duration)); err != nil {
-			return zero, "no_grant", err
+			return zero, metrics.ResultNoGrant, err
 		}
 	}
 	amt := c.restakeAmount(v, s, fee)
 	if !amt.IsPositive() || amt.LT(v.MinRestakeInt()) {
 		if lim, ok := delegateLimit(s); ok && restakeBalance(v, s, fee).GTE(v.MinRestakeInt()) {
-			return zero, "grant_limit", fmt.Errorf("delegate grant max_tokens %s%s is less than min_restake %d; give a new delegate grant",
+			return zero, metrics.ResultGrantLimit, fmt.Errorf("delegate grant max_tokens %s%s is less than min_restake %d; give a new delegate grant",
 				lim, c.cfg.Denom, v.MinRestake)
 		}
-		return amt, "below_threshold", fmt.Errorf("restakeable %s is less than min_restake %d", amt, v.MinRestake)
+		return amt, metrics.ResultBelowThreshold, fmt.Errorf("restakeable %s is less than min_restake %d", amt, v.MinRestake)
 	}
 	return amt, "", nil
 }
@@ -598,7 +599,7 @@ func (c *Claimer) send(ctx context.Context, a *action, v config.Validator, s *ch
 	// fail records a tx attempt that failed at stage.
 	fail := func(stage string, err error) error {
 		c.m.Errors.WithLabelValues(val, stage).Inc()
-		a.attempts.WithLabelValues(val, "failed").Inc()
+		a.attempts.WithLabelValues(val, metrics.ResultFailed).Inc()
 		return err
 	}
 
@@ -612,8 +613,8 @@ func (c *Claimer) send(ctx context.Context, a *action, v config.Validator, s *ch
 			typ := sdk.MsgTypeURL(m)
 			g, ok := s.Grants[typ]
 			if !ok || (g.Expiry != nil && !g.Expiry.After(deadline)) {
-				a.attempts.WithLabelValues(val, "no_grant").Inc()
-				c.m.Errors.WithLabelValues(val, "grant").Inc()
+				a.attempts.WithLabelValues(val, metrics.ResultNoGrant).Inc()
+				c.m.Errors.WithLabelValues(val, metrics.StageGrant).Inc()
 				return fmt.Errorf("no unexpired authz grant from %s to %s for %s", s.Operator.Address, s.Grantee.Address, typ)
 			}
 		}
@@ -644,10 +645,10 @@ func (c *Claimer) send(ctx context.Context, a *action, v config.Validator, s *ch
 	}
 	gasUsed, err := c.chain.Simulate(ctx, tx, simPub, from.Sequence)
 	if err != nil {
-		return fail("simulate", err)
+		return fail(metrics.StageSimulate, err)
 	}
 	if gasUsed == 0 || gasUsed > maxSimGas {
-		return fail("simulate", fmt.Errorf("simulation reported implausible gas used %d", gasUsed))
+		return fail(metrics.StageSimulate, fmt.Errorf("simulation reported implausible gas used %d", gasUsed))
 	}
 	// gas_adjustment is 10 or less, so this cannot overflow.
 	tx.GasLimit = uint64(float64(gasUsed) * c.cfg.GasAdjustment)
@@ -656,38 +657,38 @@ func (c *Claimer) send(ctx context.Context, a *action, v config.Validator, s *ch
 	tx.Fee = sdk.NewCoins(sdk.NewCoin(c.cfg.Denom, feeAmt))
 
 	if feeAmt.GT(math.NewInt(c.cfg.MaxFee)) {
-		a.attempts.WithLabelValues(val, "fee_too_high").Inc()
+		a.attempts.WithLabelValues(val, metrics.ResultFeeTooHigh).Inc()
 		return fmt.Errorf("fee %s exceeds max_fee %d", feeAmt, c.cfg.MaxFee)
 	}
 	msgs, value := mk(feeAmt)
 	tx.Msgs = wrap(msgs)
 	switch {
 	case feeAmt.GTE(value):
-		return skip("below_threshold", "fee would eat the "+a.name, "fee", feeAmt.String(), a.valueKey, value.String())
+		return skip(metrics.ResultBelowThreshold, "fee would eat the "+a.name, "fee", feeAmt.String(), a.valueKey, value.String())
 	case from.Balance.LT(feeAmt):
-		a.attempts.WithLabelValues(val, "insufficient_balance").Inc()
+		a.attempts.WithLabelValues(val, metrics.ResultInsufficientBalance).Inc()
 		return fmt.Errorf("%s balance %s cannot pay fee %s", from.Address, from.Balance, feeAmt)
 	}
 
 	log = log.With("signer", from.Address.String(), a.valueKey, value.String(), "gas_limit", tx.GasLimit, "fee", feeAmt.String())
 	if dryRun {
-		return skip("dry_run", "dry run: would send "+a.name)
+		return skip(metrics.ResultDryRun, "dry run: would send "+a.name)
 	}
 
 	// loadKey makes sure that the derived address is correct. Also make sure
 	// that the on-chain pubkey is correct.
 	key, err := c.loadKey(ctx, v, from.Address)
 	if err != nil {
-		return fail("secret", err)
+		return fail(metrics.StageSecret, err)
 	}
 	defer key.Wipe()
 	if from.PubKey != nil && !key.PubKey().Equals(from.PubKey) {
-		return fail("secret", errors.New("derived pubkey does not match the pubkey on chain"))
+		return fail(metrics.StageSecret, errors.New("derived pubkey does not match the pubkey on chain"))
 	}
 	txBytes, err := c.chain.Sign(ctx, tx, key.PrivKey(), s.ChainID, from.AccountNumber, from.Sequence)
 	key.Wipe()
 	if err != nil {
-		return fail("sign", err)
+		return fail(metrics.StageSign, err)
 	}
 
 	hash, err := c.chain.Broadcast(ctx, txBytes)
@@ -696,10 +697,10 @@ func (c *Claimer) send(ctx context.Context, a *action, v config.Validator, s *ch
 		// The node can have the tx. Track it as an unconfirmed tx, so that a
 		// later poll records its one result. Thus, do not count an attempt here.
 		c.unconfirmed[val] = &sentTx{a: a, hash: hash, fee: feeAmt, value: value, sent: c.now()}
-		c.m.Errors.WithLabelValues(val, "broadcast").Inc()
+		c.m.Errors.WithLabelValues(val, metrics.StageBroadcast).Inc()
 		return err
 	case err != nil:
-		return fail("broadcast", err)
+		return fail(metrics.StageBroadcast, err)
 	}
 	log = log.With("tx", hash)
 	log.Info(a.name + " tx broadcast")
@@ -718,7 +719,7 @@ func (c *Claimer) send(ctx context.Context, a *action, v config.Validator, s *ch
 		}
 		// The tx is in a block, but it failed. The chain still took its fee.
 		a.fees.WithLabelValues(val).Add(metrics.Float(feeAmt))
-		return fail("confirm", err)
+		return fail(metrics.StageConfirm, err)
 	}
 	c.confirmed(a, val, res, feeAmt, value, log, a.name+" confirmed")
 	return nil
@@ -727,7 +728,7 @@ func (c *Claimer) send(ctx context.Context, a *action, v config.Validator, s *ch
 // confirmed records a successful tx of a and schedules the next one.
 func (c *Claimer) confirmed(a *action, val string, res *sdk.TxResponse, fee, value math.Int, log *slog.Logger, msg string) {
 	a.fees.WithLabelValues(val).Add(metrics.Float(fee))
-	a.attempts.WithLabelValues(val, "success").Inc()
+	a.attempts.WithLabelValues(val, metrics.ResultSuccess).Inc()
 	attrs := a.record(val, res, value)
 
 	c.setFailures(a, val, 0)
@@ -776,8 +777,8 @@ func (c *Claimer) resolveUnconfirmed(ctx context.Context, val string) error {
 	res, err := c.chain.WaitTx(wctx, u.hash)
 	fail := func(err error) error {
 		delete(c.unconfirmed, val)
-		c.m.Errors.WithLabelValues(val, "confirm").Inc()
-		a.attempts.WithLabelValues(val, "failed").Inc()
+		c.m.Errors.WithLabelValues(val, metrics.StageConfirm).Inc()
+		a.attempts.WithLabelValues(val, metrics.ResultFailed).Inc()
 		return err
 	}
 	switch {

@@ -3,6 +3,7 @@ package metrics
 
 import (
 	"math/big"
+	"strings"
 
 	"cosmossdk.io/math"
 	"github.com/prometheus/client_golang/prometheus"
@@ -11,15 +12,43 @@ import (
 
 const ns = "sovr_harvest"
 
-// Label values. With this list, each series starts at zero before its first
-// event. If a counter first shows at 1, Prometheus shows no increase() for it.
-// Then the first failure after a restart is not visible.
+// The values of the result label of the attempt counters.
+const (
+	ResultSuccess                 = "success"
+	ResultFailed                  = "failed"
+	ResultBelowThreshold          = "below_threshold"
+	ResultFeeTooHigh              = "fee_too_high"
+	ResultInsufficientBalance     = "insufficient_balance"
+	ResultNoGrant                 = "no_grant"
+	ResultDryRun                  = "dry_run"
+	ResultWithdrawAddressMismatch = "withdraw_address_mismatch"
+	ResultValidatorNotBonded      = "validator_not_bonded"
+	ResultGrantLimit              = "grant_limit"
+)
+
+// The values of the stage label of errors_total.
+const (
+	StageQuery           = "query"
+	StageGrant           = "grant"
+	StageWithdrawAddress = "withdraw_address"
+	StageSimulate        = "simulate"
+	StageSecret          = "secret"
+	StageSign            = "sign"
+	StageBroadcast       = "broadcast"
+	StageConfirm         = "confirm"
+	StagePanic           = "panic"
+)
+
+// All label values. With these lists, each series starts at zero before its
+// first event, and the help texts show each value. If a counter first shows at
+// 1, Prometheus shows no increase() for it. Then the first failure after a
+// restart is not visible.
 var (
-	ClaimResults = []string{"success", "failed", "below_threshold", "fee_too_high", "insufficient_balance", "no_grant", "dry_run"}
-	ErrorStages  = []string{"query", "grant", "withdraw_address", "simulate", "secret", "sign", "broadcast", "confirm", "panic"}
+	ClaimResults = []string{ResultSuccess, ResultFailed, ResultBelowThreshold, ResultFeeTooHigh, ResultInsufficientBalance, ResultNoGrant, ResultDryRun}
+	ErrorStages  = []string{StageQuery, StageGrant, StageWithdrawAddress, StageSimulate, StageSecret, StageSign, StageBroadcast, StageConfirm, StagePanic}
 	// RestakeResults has the claim results, and the results that only a
 	// restake has.
-	RestakeResults = append(append([]string{}, ClaimResults...), "withdraw_address_mismatch", "validator_not_bonded", "grant_limit")
+	RestakeResults = append(append([]string{}, ClaimResults...), ResultWithdrawAddressMismatch, ResultValidatorNotBonded, ResultGrantLimit)
 )
 
 type Metrics struct {
@@ -102,7 +131,8 @@ func New(version, chainID string) *Metrics {
 		FeesPaid: prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: ns, Name: "fees_paid_usovr_total",
 			Help: "Fees for the claim txs that this process sent."}, v),
 		ClaimAttempts: prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: ns, Name: "claim_attempts_total",
-			Help: "Claim decisions by result: success, failed (a simulate, secret, sign, broadcast, or confirm error), below_threshold, fee_too_high, insufficient_balance, no_grant, dry_run."}, []string{"validator", "result"}),
+			Help: "Claim decisions by result: " + strings.Join(ClaimResults, ", ") + ". " + ResultFailed +
+				" is a simulate, secret, sign, broadcast, or confirm error. After an unknown broadcast result, the claimer counts the attempt only when it knows the result."}, []string{"validator", "result"}),
 		ClaimFailures: prometheus.NewGaugeVec(prometheus.GaugeOpts{Namespace: ns, Name: "claim_consecutive_failures",
 			Help: "Number of failed claim attempts in a row. A successful claim or a skipped claim sets it to 0."}, v),
 		LastClaim: prometheus.NewGaugeVec(prometheus.GaugeOpts{Namespace: ns, Name: "last_claim_timestamp_seconds",
@@ -120,7 +150,7 @@ func New(version, chainID string) *Metrics {
 		RestakeFeesPaid: prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: ns, Name: "restake_fees_paid_usovr_total",
 			Help: "Fees for the restake txs that this process sent."}, v),
 		RestakeAttempts: prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: ns, Name: "restake_attempts_total",
-			Help: "Restake decisions by result: the claim results, and withdraw_address_mismatch, validator_not_bonded, grant_limit."}, []string{"validator", "result"}),
+			Help: "Restake decisions by result: " + strings.Join(RestakeResults, ", ") + "."}, []string{"validator", "result"}),
 		RestakeFailures: prometheus.NewGaugeVec(prometheus.GaugeOpts{Namespace: ns, Name: "restake_consecutive_failures",
 			Help: "Number of failed restake attempts in a row. A successful restake or a skipped restake sets it to 0."}, v),
 		LastRestake: prometheus.NewGaugeVec(prometheus.GaugeOpts{Namespace: ns, Name: "last_restake_timestamp_seconds",
@@ -134,7 +164,7 @@ func New(version, chainID string) *Metrics {
 		LastPollOK: prometheus.NewGauge(prometheus.GaugeOpts{Namespace: ns, Name: "last_successful_poll_timestamp_seconds",
 			Help: "Time of the last poll cycle with no errors."}),
 		Errors: prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: ns, Name: "errors_total",
-			Help: "Errors by stage: query, grant, withdraw_address, simulate, secret, sign, broadcast, confirm, panic."}, []string{"validator", "stage"}),
+			Help: "Errors by stage: " + strings.Join(ErrorStages, ", ") + "."}, []string{"validator", "stage"}),
 		SecretFetch: prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: ns, Name: "secret_fetch_total",
 			Help: "1Password secret fetches by result (ok, error)."}, []string{"result"}),
 		SecretTime: prometheus.NewHistogram(prometheus.HistogramOpts{Namespace: ns, Name: "secret_fetch_duration_seconds",

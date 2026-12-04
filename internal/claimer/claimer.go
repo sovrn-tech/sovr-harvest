@@ -342,9 +342,9 @@ func (c *Claimer) observe(v config.Validator, s *chain.Snapshot) {
 			"validator", val, "err", s.WithdrawAddressErr)
 	}
 	from := s.Signer()
-	c.m.AccountBalance.WithLabelValues(val, from.Address.String(), "signer").Set(metrics.Float(from.Balance))
+	c.m.AccountBalance.WithLabelValues(val, from.Address.String(), metrics.RoleSigner).Set(metrics.Float(from.Balance))
 	if s.Grantee != nil {
-		c.m.AccountBalance.WithLabelValues(val, s.Operator.Address.String(), "operator").Set(metrics.Float(s.Operator.Balance))
+		c.m.AccountBalance.WithLabelValues(val, s.Operator.Address.String(), metrics.RoleOperator).Set(metrics.Float(s.Operator.Balance))
 		for _, typ := range wantedMsgTypes(v) {
 			g, ok := s.Grants[typ]
 			switch {

@@ -46,6 +46,13 @@ const (
 	SourceSelfDelegation = "self_delegation"
 )
 
+// The values of the role label of account_balance_usovr. The low balance alert
+// in examples/alerts.yml selects RoleSigner.
+const (
+	RoleSigner   = "signer"
+	RoleOperator = "operator"
+)
+
 // The values of the result label of polls_total and secret_fetch_total. Only
 // RecordPoll and RecordSecretFetch set them.
 const (
@@ -142,7 +149,7 @@ func New(version, chainID string) *Metrics {
 		WithdrawAddressMatchesOperator: prometheus.NewGaugeVec(prometheus.GaugeOpts{Namespace: ns, Name: "withdraw_address_matches_operator",
 			Help: "1 if the withdraw address of the operator is the operator account, 0 if it is not. The claimer sets it when the withdraw address query succeeds. A restake stops on 0. A claim still sends the rewards to that address."}, v),
 		AccountBalance: prometheus.NewGaugeVec(prometheus.GaugeOpts{Namespace: ns, Name: "account_balance_usovr",
-			Help: "Spendable balance by role: signer (signs and pays the claim fees) or operator (shown when an authz grantee signs)."}, []string{"validator", "address", "role"}),
+			Help: "Spendable balance by role: " + RoleSigner + " (signs and pays the claim fees) or " + RoleOperator + " (shown when an authz grantee signs)."}, []string{"validator", "address", "role"}),
 		NextClaim: prometheus.NewGaugeVec(prometheus.GaugeOpts{Namespace: ns, Name: "next_claim_timestamp_seconds",
 			Help: "Earliest time that the claimer can send the next claim."}, v),
 		GrantExpiry: prometheus.NewGaugeVec(prometheus.GaugeOpts{Namespace: ns, Name: "authz_grant_expiry_timestamp_seconds",

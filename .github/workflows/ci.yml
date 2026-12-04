@@ -23,7 +23,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
       # Restores the Nix store from an earlier run. The Go dependency cache
       # (goCache) takes approximately 2 minutes to build. Only main saves the
       # cache, because a pull request cannot use the cache of another one.

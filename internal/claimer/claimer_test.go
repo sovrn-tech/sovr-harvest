@@ -121,7 +121,7 @@ func newFixture(t *testing.T) *fixture {
 	sovr.Init()
 	entropy, _ := bip39.NewEntropy(256)
 	mnemonic, _ := bip39.NewMnemonic(entropy)
-	bz, err := hd.Secp256k1.Derive()(mnemonic, "", config.DefaultHDPath)
+	bz, err := hd.Secp256k1.Derive()(mnemonic, "", sovr.DefaultHDPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,7 +136,7 @@ func newFixture(t *testing.T) *fixture {
 		TxTimeout:       config.Duration{Duration: time.Minute},
 		Validators: []config.Validator{{
 			OperatorAddress: sdk.ValAddress(acc).String(), MnemonicRef: ref,
-			HDPath: config.DefaultHDPath, MinClaim: 1_000_000,
+			HDPath: sovr.DefaultHDPath, MinClaim: 1_000_000,
 		}},
 	}
 	if err := cfg.Validate(); err != nil {
@@ -319,7 +319,7 @@ func (f *fixture) withGrantee(t *testing.T) *chain.Account {
 	t.Helper()
 	entropy, _ := bip39.NewEntropy(256)
 	mnemonic, _ := bip39.NewMnemonic(entropy)
-	bz, err := hd.Secp256k1.Derive()(mnemonic, "", config.DefaultHDPath)
+	bz, err := hd.Secp256k1.Derive()(mnemonic, "", sovr.DefaultHDPath)
 	if err != nil {
 		t.Fatal(err)
 	}

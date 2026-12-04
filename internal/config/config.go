@@ -20,13 +20,12 @@ import (
 	"github.com/sovrn-tech/sovr-harvest/internal/sovr"
 )
 
-const DefaultHDPath = "m/44'/118'/0'/0/0"
-
 type Config struct {
-	ChainID      string   `toml:"chain_id"`
-	GRPCEndpoint string   `toml:"grpc_endpoint"`
-	GRPCInsecure bool     `toml:"grpc_insecure"` // plaintext gRPC, for a node on localhost
-	Listen       string   `toml:"listen_address"`
+	ChainID      string `toml:"chain_id"`
+	GRPCEndpoint string `toml:"grpc_endpoint"`
+	GRPCInsecure bool   `toml:"grpc_insecure"` // plaintext gRPC, for a node on localhost
+	Listen       string `toml:"listen_address"`
+	// Denom must be sovr.Denom.
 	Denom        string   `toml:"denom"`
 	PollInterval Duration `toml:"poll_interval"`
 	// ClaimInterval is the minimum time between claims for one validator.
@@ -199,12 +198,12 @@ func Load(path string) (*Config, error) {
 		ChainID:         "sovr-1",
 		GRPCEndpoint:    "grpc.sovrchain.net:443",
 		Listen:          "127.0.0.1:9657",
-		Denom:           "usovr",
+		Denom:           sovr.Denom,
 		PollInterval:    Duration{5 * time.Minute},
 		ClaimInterval:   Duration{24 * time.Hour},
 		ClaimJitter:     Duration{30 * time.Minute},
 		RestakeInterval: Duration{24 * time.Hour},
-		GasPrice:        "0.002usovr",
+		GasPrice:        "0.002" + sovr.Denom,
 		GasAdjustment:   1.4,
 		MaxFee:          50_000,
 		TxTimeout:       Duration{2 * time.Minute},
@@ -222,7 +221,7 @@ func Load(path string) (*Config, error) {
 	}
 	for i := range c.Validators {
 		if c.Validators[i].HDPath == "" {
-			c.Validators[i].HDPath = DefaultHDPath
+			c.Validators[i].HDPath = sovr.DefaultHDPath
 		}
 		if c.Validators[i].MinClaim == 0 {
 			c.Validators[i].MinClaim = 1_000_000
@@ -243,6 +242,10 @@ func (c *Config) Validate() error {
 	}
 	if c.GRPCEndpoint == "" {
 		errs = append(errs, errors.New("grpc_endpoint is required"))
+	}
+	// The metric names say usovr. With another denom, they would be wrong.
+	if c.Denom != sovr.Denom {
+		errs = append(errs, fmt.Errorf("denom must be %q, not %q", sovr.Denom, c.Denom))
 	}
 	gp, err := sdk.ParseDecCoin(c.GasPrice)
 	switch {

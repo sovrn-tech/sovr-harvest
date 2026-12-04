@@ -204,7 +204,8 @@ For local tests, give the token in `OP_SERVICE_ACCOUNT_TOKEN` or in
 (see [Secrets file](#secrets-file-alternative-to-1password)). If your
 `ulimit -l` is low, add `-no-harden`.
 
-Refer to `examples/config.toml` for all settings.
+Refer to `examples/config.toml` for all settings. The `denom` key accepts only
+`usovr`, because the metric names contain this unit.
 
 ## Authz grantee (recommended)
 

@@ -42,7 +42,7 @@ import (
 
 // Chain is the part of *chain.Client that the claimer uses.
 type Chain interface {
-	Snapshot(ctx context.Context, valoper sdk.ValAddress, denom string, grantee sdk.AccAddress, withdraw bool) (*chain.Snapshot, error)
+	Snapshot(ctx context.Context, valoper sdk.ValAddress, denom string, grantee sdk.AccAddress) (*chain.Snapshot, error)
 	Simulate(ctx context.Context, tx chain.Tx, pub cryptotypes.PubKey, seq uint64) (uint64, error)
 	Sign(ctx context.Context, tx chain.Tx, priv cryptotypes.PrivKey, chainID string, accNum, seq uint64) ([]byte, error)
 	Broadcast(ctx context.Context, txBytes []byte) (string, error)
@@ -240,12 +240,9 @@ func (c *Claimer) pollOne(ctx context.Context, v config.Validator, mode Mode) (e
 		_, lateErr = c.settle(u.a, val, c.resolveUnconfirmed(ctx, u), log)
 	}
 
-	// Only a restake uses the withdraw address. A fault in this query must
-	// not stop the claims. Snapshot thus keeps that error in the snapshot,
-	// and only the restake fails.
-	// Always get the withdraw address. A claim sends the rewards to it. Thus,
-	// the operator must see a change. The query error does not stop a claim.
-	snap, err := c.chain.Snapshot(ctx, valoper, c.cfg.Denom, v.Grantee(), true)
+	// A claim sends the rewards to the withdraw address. Thus, the operator must
+	// see a change. Only a restake stops if the withdraw address query fails.
+	snap, err := c.chain.Snapshot(ctx, valoper, c.cfg.Denom, v.Grantee())
 	if err != nil {
 		c.m.Errors.WithLabelValues(val, metrics.StageQuery).Inc()
 		return errors.Join(lateErr, err)
@@ -450,7 +447,7 @@ func (c *Claimer) planRestake(v config.Validator, s *chain.Snapshot, fee math.In
 		return zero, metrics.ResultValidatorNotBonded, errors.New("validator is not bonded or is jailed")
 	}
 	if s.Grantee != nil {
-		if err := checkDelegateGrant(val, c.cfg.Denom, s, s.BlockTime.Add(c.cfg.TxTimeout.Duration)); err != nil {
+		if err := c.checkDelegateGrant(val, s); err != nil {
 			return zero, metrics.ResultNoGrant, err
 		}
 	}
@@ -498,19 +495,31 @@ func delegateLimit(s *chain.Snapshot) (math.Int, bool) {
 	return sa.MaxTokens.Amount, true
 }
 
+// usableGrant returns the grant from the operator to the grantee for the msg
+// type typ. The grant must exist, and it must not expire before a tx that the
+// claimer sends now can get into a block.
+func (c *Claimer) usableGrant(s *chain.Snapshot, typ string) (chain.Grant, error) {
+	g, ok := s.Grants[typ]
+	deadline := s.BlockTime.Add(c.cfg.TxTimeout.Duration)
+	if !ok || (g.Expiry != nil && !g.Expiry.After(deadline)) {
+		return chain.Grant{}, fmt.Errorf("no unexpired authz grant from %s to %s for %s", s.Operator.Address, s.Grantee.Address, typ)
+	}
+	return g, nil
+}
+
 // checkDelegateGrant makes sure that the delegate grant to the grantee is a
 // StakeAuthorization that allows delegations only to val. A generic grant,
 // or a grant for other validators, lets a person with the grantee key bond
 // the operator funds to a validator of that person. That validator can then
 // be slashed.
 //
-// The grant must also not expire before deadline. send does the same check,
-// but the restakeable gauge uses only this function. Without this check, the
-// gauge would show an amount for a restake that fails.
-func checkDelegateGrant(val, denom string, s *chain.Snapshot, deadline time.Time) error {
-	g, ok := s.Grants[msgTypeDelegate]
-	if !ok || (g.Expiry != nil && !g.Expiry.After(deadline)) {
-		return fmt.Errorf("no unexpired authz grant from %s to %s for %s", s.Operator.Address, s.Grantee.Address, msgTypeDelegate)
+// The grant must also be usable, as usableGrant defines it. send does the same
+// check, but the restakeable gauge uses only this function. Without this
+// check, the gauge would show an amount for a restake that fails.
+func (c *Claimer) checkDelegateGrant(val string, s *chain.Snapshot) error {
+	g, err := c.usableGrant(s, msgTypeDelegate)
+	if err != nil {
+		return err
 	}
 	sa, ok := g.Authorization.(*stakingtypes.StakeAuthorization)
 	if !ok {
@@ -527,8 +536,8 @@ func checkDelegateGrant(val, denom string, s *chain.Snapshot, deadline time.Time
 		if err := sa.MaxTokens.Validate(); err != nil {
 			return fmt.Errorf("delegate grant max_tokens is not valid: %w", err)
 		}
-		if sa.MaxTokens.Denom != denom {
-			return fmt.Errorf("delegate grant max_tokens denom is %q, want %q", sa.MaxTokens.Denom, denom)
+		if sa.MaxTokens.Denom != c.cfg.Denom {
+			return fmt.Errorf("delegate grant max_tokens denom is %q, want %q", sa.MaxTokens.Denom, c.cfg.Denom)
 		}
 	}
 	return nil
@@ -551,15 +560,10 @@ func (c *Claimer) send(ctx context.Context, a *action, v config.Validator, s *ch
 	msgs, _ := mk(math.NewInt(c.cfg.MaxFee))
 	if s.Grantee != nil {
 		// Check the grants here. If the simulation fails instead, the error does
-		// not tell what to repair. A grant must not expire before the tx is in a
-		// block.
-		deadline := s.BlockTime.Add(c.cfg.TxTimeout.Duration)
+		// not tell what to repair.
 		for _, m := range msgs {
-			typ := sdk.MsgTypeURL(m)
-			g, ok := s.Grants[typ]
-			if !ok || (g.Expiry != nil && !g.Expiry.After(deadline)) {
-				return fail(metrics.ResultNoGrant, metrics.StageGrant,
-					fmt.Errorf("no unexpired authz grant from %s to %s for %s", s.Operator.Address, s.Grantee.Address, typ))
+			if _, err := c.usableGrant(s, sdk.MsgTypeURL(m)); err != nil {
+				return fail(metrics.ResultNoGrant, metrics.StageGrant, err)
 			}
 		}
 	}

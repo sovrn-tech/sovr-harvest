@@ -40,6 +40,8 @@ type OnePassword struct {
 	Version   string
 }
 
+// Fetch reads the service account token and resolves the op:// reference ref.
+// An empty value is an error.
 func (o OnePassword) Fetch(ctx context.Context, ref string) ([]byte, error) {
 	token, err := o.token()
 	if err != nil {
@@ -99,6 +101,9 @@ type File struct {
 	Path string
 }
 
+// Fetch returns the value of the file://key reference ref from the secrets
+// file. The file must be a regular file that group and other cannot read, and
+// that the current user or root owns. A missing or empty key is an error.
 func (f File) Fetch(_ context.Context, ref string) ([]byte, error) {
 	key, ok := strings.CutPrefix(ref, "file://")
 	if !ok {
@@ -169,6 +174,8 @@ type Chain struct {
 	File        *File
 }
 
+// Fetch resolves ref with the backend for its scheme, op:// or file://. A
+// scheme that has no backend is an error.
 func (c Chain) Fetch(ctx context.Context, ref string) ([]byte, error) {
 	switch {
 	case strings.HasPrefix(ref, "op://"):
@@ -189,6 +196,7 @@ func (c Chain) Fetch(ctx context.Context, ref string) ([]byte, error) {
 // Static returns fixed values. Use it only in tests.
 type Static map[string]string
 
+// Fetch returns a copy of the value for ref. An unknown ref is an error.
 func (s Static) Fetch(_ context.Context, ref string) ([]byte, error) {
 	v, ok := s[ref]
 	if !ok {

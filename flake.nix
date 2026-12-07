@@ -51,6 +51,29 @@
               }
             ];
           }).config.systemd.units."sovr-harvest.service".unit;
+        # The Nix files must use the same names as the Go code.
+        names = nixpkgs.legacyPackages.${system}.runCommand "sovr-harvest-names" { } ''
+          # get FILE PATTERN prints the one value that PATTERN finds in FILE.
+          get() {
+            v=$(sed -n "s|$2|\1|p" "$1")
+            [ -n "$v" ] || { echo "no match for $2 in $1" >&2; exit 1; }
+            echo "$v"
+          }
+          # need FILE TEXT fails if FILE does not contain TEXT.
+          need() {
+            grep -qF -- "$2" "$1" || { echo "$1 does not contain $2" >&2; exit 1; }
+          }
+          port=$(get ${./internal/config/config.go} '.*Listen: *"127\.0\.0\.1:\([0-9]*\)".*')
+          dir=$(get ${./cmd/sovr-harvest/main.go} '.*fs.String("config", "/\(.*\)/config\.toml".*')
+          token=$(get ${./internal/secret/secret.go} '^const credentialName = "\(.*\)"')
+          secrets=$(get ${./internal/secret/secret.go} '^const secretsFileCredentialName = "\(.*\)"')
+          need ${./nix/docker.nix} "ExposedPorts.\"$port/tcp\""
+          need ${./nix/docker.nix} "$dir"
+          need ${./nix/module.nix} "\"$token:"
+          need ${./nix/module.nix} "\"$secrets:"
+          need ${./nix/module.nix} "/sovr-harvest.service/$secrets\""
+          touch $out
+        '';
         # Checks and unit-tests the example alert rules.
         alerts =
           nixpkgs.legacyPackages.${system}.runCommand "sovr-harvest-alerts"

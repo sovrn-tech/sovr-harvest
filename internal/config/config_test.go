@@ -9,6 +9,8 @@ import (
 	"time"
 
 	sdk "github.com/cosmos/cosmos-sdk/types"
+
+	"github.com/sovrn-tech/sovr-harvest/internal/sovr"
 )
 
 func write(t *testing.T, body string) string {
@@ -35,7 +37,7 @@ func TestDefaults(t *testing.T) {
 		t.Fatalf("unexpected defaults: %+v", c)
 	}
 	v := c.Validators[0]
-	if v.HDPath != DefaultHDPath || v.MinClaim != 1_000_000 || !v.WantCommission() || !v.WantSelfDelegation() {
+	if v.HDPath != sovr.DefaultHDPath || v.MinClaim != 1_000_000 || !v.WantCommission() || !v.WantSelfDelegation() {
 		t.Fatalf("unexpected validator defaults: %+v", v)
 	}
 	if v.Restake || v.MinRestake != 1_000_000 || v.Reserve().Int64() != DefaultRestakeReserve || c.RestakeInterval.Duration != 24*time.Hour {
@@ -133,6 +135,7 @@ func TestRejects(t *testing.T) {
 		"file ref without secrets_file": strings.Replace(minimal, `"op://sovr/validator/mnemonic"`, `"file://validator1"`, 1),
 		"account address":               strings.Replace(minimal, "sovrvaloper1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpwmje0", "sovr1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqkn2gdw", 1),
 		"gas denom":                     "gas_price = \"0.1uatom\"\n" + minimal,
+		"other denom":                   "denom = \"uatom\"\ngas_price = \"0.1uatom\"\n" + minimal,
 		"short interval":                "claim_interval = \"5m\"\n" + minimal,
 		"nothing to claim":              minimal + "claim_commission = false\nclaim_self_delegation = false\n",
 		"no validators":                 "chain_id = \"sovr-1\"\n",

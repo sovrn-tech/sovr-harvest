@@ -45,9 +45,14 @@ func Derive(mnemonic []byte, hdPath string, want sdk.AccAddress) (*Key, error) {
 	return k, nil
 }
 
+// PrivKey returns the private key, for the signature. Do not use it after Wipe.
 func (k *Key) PrivKey() cryptotypes.PrivKey { return k.priv }
-func (k *Key) PubKey() cryptotypes.PubKey   { return k.priv.PubKey() }
-func (k *Key) Address() sdk.AccAddress      { return sdk.AccAddress(k.priv.PubKey().Address()) }
+
+// PubKey returns the public key. Do not call it after Wipe.
+func (k *Key) PubKey() cryptotypes.PubKey { return k.priv.PubKey() }
+
+// Address returns the account address of the key. Do not call it after Wipe.
+func (k *Key) Address() sdk.AccAddress { return sdk.AccAddress(k.priv.PubKey().Address()) }
 
 // Wipe writes zeros over the private key bytes.
 func (k *Key) Wipe() {

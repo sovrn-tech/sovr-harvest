@@ -20,13 +20,12 @@ import (
 	"github.com/sovrn-tech/sovr-harvest/internal/sovr"
 )
 
-const DefaultHDPath = "m/44'/118'/0'/0/0"
-
 type Config struct {
-	ChainID      string   `toml:"chain_id"`
-	GRPCEndpoint string   `toml:"grpc_endpoint"`
-	GRPCInsecure bool     `toml:"grpc_insecure"` // plaintext gRPC, for a node on localhost
-	Listen       string   `toml:"listen_address"`
+	ChainID      string `toml:"chain_id"`
+	GRPCEndpoint string `toml:"grpc_endpoint"`
+	GRPCInsecure bool   `toml:"grpc_insecure"` // plaintext gRPC, for a node on localhost
+	Listen       string `toml:"listen_address"`
+	// Denom must be sovr.Denom.
 	Denom        string   `toml:"denom"`
 	PollInterval Duration `toml:"poll_interval"`
 	// ClaimInterval is the minimum time between claims for one validator.
@@ -108,7 +107,12 @@ func (v Validator) Reserve() math.Int {
 
 func (v Validator) MinRestakeInt() math.Int { return math.NewInt(v.MinRestake) }
 
+// WantCommission reports if a claim withdraws the commission. It is true if
+// claim_commission is not set.
 func (v Validator) WantCommission() bool { return v.ClaimCommission == nil || *v.ClaimCommission }
+
+// WantSelfDelegation reports if a claim withdraws the self-delegation
+// rewards. It is true if claim_self_delegation is not set.
 func (v Validator) WantSelfDelegation() bool {
 	return v.ClaimSelfDelegation == nil || *v.ClaimSelfDelegation
 }
@@ -174,6 +178,7 @@ func (v Validator) MinClaimInt() math.Int { return math.NewInt(v.MinClaim) }
 // "24h".
 type Duration struct{ time.Duration }
 
+// UnmarshalText reads a duration in the format of time.ParseDuration.
 func (d *Duration) UnmarshalText(b []byte) error {
 	v, err := time.ParseDuration(string(b))
 	if err != nil {
@@ -183,18 +188,22 @@ func (d *Duration) UnmarshalText(b []byte) error {
 	return nil
 }
 
+// Load reads the config file at path, sets the default of each key that is not
+// in the file, and validates the result. An unknown key is an error. Do not use
+// the Config if Load returns an error. Load also sets the global SOVR address
+// prefixes.
 func Load(path string) (*Config, error) {
 	sovr.Init()
 	c := &Config{
 		ChainID:         "sovr-1",
 		GRPCEndpoint:    "grpc.sovrchain.net:443",
 		Listen:          "127.0.0.1:9657",
-		Denom:           "usovr",
+		Denom:           sovr.Denom,
 		PollInterval:    Duration{5 * time.Minute},
 		ClaimInterval:   Duration{24 * time.Hour},
 		ClaimJitter:     Duration{30 * time.Minute},
 		RestakeInterval: Duration{24 * time.Hour},
-		GasPrice:        "0.002usovr",
+		GasPrice:        "0.002" + sovr.Denom,
 		GasAdjustment:   1.4,
 		MaxFee:          50_000,
 		TxTimeout:       Duration{2 * time.Minute},
@@ -212,7 +221,7 @@ func Load(path string) (*Config, error) {
 	}
 	for i := range c.Validators {
 		if c.Validators[i].HDPath == "" {
-			c.Validators[i].HDPath = DefaultHDPath
+			c.Validators[i].HDPath = sovr.DefaultHDPath
 		}
 		if c.Validators[i].MinClaim == 0 {
 			c.Validators[i].MinClaim = 1_000_000
@@ -233,6 +242,10 @@ func (c *Config) Validate() error {
 	}
 	if c.GRPCEndpoint == "" {
 		errs = append(errs, errors.New("grpc_endpoint is required"))
+	}
+	// The metric names say usovr. With another denom, they would be wrong.
+	if c.Denom != sovr.Denom {
+		errs = append(errs, fmt.Errorf("denom must be %q, not %q", sovr.Denom, c.Denom))
 	}
 	gp, err := sdk.ParseDecCoin(c.GasPrice)
 	switch {

@@ -17,11 +17,8 @@ dockerTools.buildLayeredImage {
   '';
   config = {
     Entrypoint = [ (lib.getExe sovr-harvest) ];
-    Cmd = [
-      "run"
-      "-config"
-      "/etc/sovr-harvest/config.toml"
-    ];
+    # The default of -config is /etc/sovr-harvest/config.toml.
+    Cmd = [ "run" ];
     # nobody:nogroup. The process does not need root.
     User = "65534:65534";
     ExposedPorts."9657/tcp" = { };

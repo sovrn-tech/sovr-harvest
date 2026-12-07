@@ -344,12 +344,17 @@ type rewardsServer struct {
 	outstanding sdk.DecCoins
 	commission  sdk.DecCoins
 	delegation  []distrtypes.DelegationDelegatorReward
+	withdraw    string
 }
 
 func (s rewardsServer) ValidatorOutstandingRewards(context.Context, *distrtypes.QueryValidatorOutstandingRewardsRequest) (*distrtypes.QueryValidatorOutstandingRewardsResponse, error) {
 	return &distrtypes.QueryValidatorOutstandingRewardsResponse{
 		Rewards: distrtypes.ValidatorOutstandingRewards{Rewards: s.outstanding},
 	}, nil
+}
+
+func (s rewardsServer) DelegatorWithdrawAddress(context.Context, *distrtypes.QueryDelegatorWithdrawAddressRequest) (*distrtypes.QueryDelegatorWithdrawAddressResponse, error) {
+	return &distrtypes.QueryDelegatorWithdrawAddressResponse{WithdrawAddress: s.withdraw}, nil
 }
 
 func (s rewardsServer) ValidatorCommission(context.Context, *distrtypes.QueryValidatorCommissionRequest) (*distrtypes.QueryValidatorCommissionResponse, error) {
@@ -426,7 +431,7 @@ func TestSnapshotNoTokensIsError(t *testing.T) {
 		cmtservice.RegisterServiceServer(srv, &cmtServer{})
 		stakingtypes.RegisterQueryServer(srv, &stakingServer{})
 	})
-	if _, err := c.Snapshot(context.Background(), valoper, "usovr", nil, false); err == nil {
+	if _, err := c.Snapshot(context.Background(), valoper, "usovr", nil); err == nil {
 		t.Fatal("expected error for missing tokens")
 	}
 }
@@ -451,7 +456,7 @@ func TestSnapshotNilRewardAmountIsError(t *testing.T) {
 		banktypes.RegisterQueryServer(srv, &bankServer{})
 		distrtypes.RegisterQueryServer(srv, &rewardsServer{})
 	})
-	if _, err := c.Snapshot(context.Background(), valoper, "usovr", nil, false); err == nil {
+	if _, err := c.Snapshot(context.Background(), valoper, "usovr", nil); err == nil {
 		t.Fatal("expected error for missing reward amount")
 	}
 }
@@ -477,13 +482,17 @@ func TestSnapshotValidReply(t *testing.T) {
 		banktypes.RegisterQueryServer(srv, &bankServer{})
 		distrtypes.RegisterQueryServer(srv, r)
 	})
-	s, err := c.Snapshot(context.Background(), valoper, "usovr", nil, false)
+	r.withdraw = addr.String()
+	s, err := c.Snapshot(context.Background(), valoper, "usovr", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := math.NewInt(42)
 	if !s.Tokens.Equal(want) || !s.Outstanding.Equal(math.NewInt(6)) || !s.Commission.Equal(math.NewInt(2)) || !s.SelfRewards.Equal(math.NewInt(1)) {
 		t.Fatalf("snapshot = tokens %s outstanding %s commission %s self %s", s.Tokens, s.Outstanding, s.Commission, s.SelfRewards)
+	}
+	if !s.WithdrawAddress.Equals(addr) {
+		t.Fatalf("withdraw address = %s (%v), want %s", s.WithdrawAddress, s.WithdrawAddressErr, addr)
 	}
 }
 

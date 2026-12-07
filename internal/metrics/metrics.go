@@ -56,13 +56,13 @@ const (
 // The values of the result label of polls_total and secret_fetch_total. Only
 // RecordPoll and RecordSecretFetch set them.
 const (
-	outcomeOK    = "ok"
-	outcomeError = "error"
+	statusOK    = "ok"
+	statusError = "error"
 )
 
 var (
 	sources  = []string{SourceCommission, SourceSelfDelegation}
-	outcomes = []string{outcomeOK, outcomeError}
+	statuses = []string{statusOK, statusError}
 )
 
 // All label values. With these lists, each series starts at zero before its
@@ -186,7 +186,7 @@ func New(version, chainID string) *Metrics {
 		NextRestake: prometheus.NewGaugeVec(prometheus.GaugeOpts{Namespace: ns, Name: "next_restake_timestamp_seconds",
 			Help: "Earliest time that the claimer can send the next restake."}, v),
 		Polls: prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: ns, Name: "polls_total",
-			Help: "Poll cycles by result (" + strings.Join(outcomes, ", ") + ")."}, []string{"result"}),
+			Help: "Poll cycles by result (" + strings.Join(statuses, ", ") + ")."}, []string{"result"}),
 		LastPoll: prometheus.NewGauge(prometheus.GaugeOpts{Namespace: ns, Name: "last_poll_timestamp_seconds",
 			Help: "Time of the last poll cycle."}),
 		LastPollOK: prometheus.NewGauge(prometheus.GaugeOpts{Namespace: ns, Name: "last_successful_poll_timestamp_seconds",
@@ -194,7 +194,7 @@ func New(version, chainID string) *Metrics {
 		Errors: prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: ns, Name: "errors_total",
 			Help: "Errors by stage: " + strings.Join(ErrorStages, ", ") + "."}, []string{"validator", "stage"}),
 		SecretFetch: prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: ns, Name: "secret_fetch_total",
-			Help: "1Password secret fetches by result (" + strings.Join(outcomes, ", ") + ")."}, []string{"result"}),
+			Help: "1Password secret fetches by result (" + strings.Join(statuses, ", ") + ")."}, []string{"result"}),
 		SecretTime: prometheus.NewHistogram(prometheus.HistogramOpts{Namespace: ns, Name: "secret_fetch_duration_seconds",
 			Help: "Time to get a secret from 1Password.", Buckets: []float64{.25, .5, 1, 2, 5, 10, 30}}),
 	}
@@ -208,7 +208,7 @@ func New(version, chainID string) *Metrics {
 		m.SecretFetch, m.SecretTime,
 	)
 	m.BuildInfo.WithLabelValues(version, chainID).Set(1)
-	for _, r := range outcomes {
+	for _, r := range statuses {
 		m.Polls.WithLabelValues(r)
 		m.SecretFetch.WithLabelValues(r)
 	}
@@ -219,7 +219,7 @@ func New(version, chainID string) *Metrics {
 // joined error of all validators, or nil.
 func (m *Metrics) RecordPoll(at time.Time, err error) {
 	m.LastPoll.Set(float64(at.Unix()))
-	m.Polls.WithLabelValues(outcome(err)).Inc()
+	m.Polls.WithLabelValues(status(err)).Inc()
 	if err == nil {
 		m.LastPollOK.Set(float64(at.Unix()))
 	}
@@ -228,14 +228,14 @@ func (m *Metrics) RecordPoll(at time.Time, err error) {
 // RecordSecretFetch records one secret fetch, its duration, and its error.
 func (m *Metrics) RecordSecretFetch(took time.Duration, err error) {
 	m.SecretTime.Observe(took.Seconds())
-	m.SecretFetch.WithLabelValues(outcome(err)).Inc()
+	m.SecretFetch.WithLabelValues(status(err)).Inc()
 }
 
-func outcome(err error) string {
+func status(err error) string {
 	if err != nil {
-		return outcomeError
+		return statusError
 	}
-	return outcomeOK
+	return statusOK
 }
 
 // InitValidator makes the counter series of val, with the value zero.

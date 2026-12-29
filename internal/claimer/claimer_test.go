@@ -48,21 +48,14 @@ type fakeChain struct {
 	panicMsg     string // Snapshot panics with this message
 	waits        int
 	calls        []string
-	// withdrawQueries records, for each snapshot, if the claimer asked for
-	// the withdraw address.
-	withdrawQueries []bool
 }
 
-func (f *fakeChain) Snapshot(_ context.Context, _ sdk.ValAddress, _ string, _ sdk.AccAddress, withdraw bool) (*chain.Snapshot, error) {
+func (f *fakeChain) Snapshot(_ context.Context, _ sdk.ValAddress, _ string, _ sdk.AccAddress) (*chain.Snapshot, error) {
 	if f.panicMsg != "" {
 		panic(f.panicMsg)
 	}
 	f.calls = append(f.calls, "snapshot")
-	f.withdrawQueries = append(f.withdrawQueries, withdraw)
 	s := f.snap
-	if !withdraw {
-		s.WithdrawAddress, s.WithdrawAddressErr = nil, nil
-	}
 	return &s, nil
 }
 func (f *fakeChain) Simulate(_ context.Context, tx chain.Tx, pub cryptotypes.PubKey, _ uint64) (uint64, error) {
@@ -1120,24 +1113,6 @@ func TestRestakeLateConfirmation(t *testing.T) {
 	}
 	if f.restakeAttempts("success") != 1 || f.attempts("success") != 0 || f.chain.broadcast != 1 {
 		t.Fatal("late restake not recorded once as a restake")
-	}
-}
-
-// TestWithdrawAddressOnlyForRestake checks that the claimer asks for the
-// withdraw address only for a validator with restake. Without restake, a
-// fault in this query must not stop the claims.
-func TestWithdrawAddressQueriedAlways(t *testing.T) {
-	f := newFixture(t)
-	f.noRewards()
-	if err := f.cl.Poll(context.Background(), ModeScheduled); err != nil {
-		t.Fatal(err)
-	}
-	f.withRestake(t)
-	if err := f.cl.Poll(context.Background(), ModeScheduled); err != nil {
-		t.Fatal(err)
-	}
-	if got := f.chain.withdrawQueries; len(got) != 2 || !got[0] || !got[1] {
-		t.Fatalf("withdraw address queries = %v, want [true true]", got)
 	}
 }
 

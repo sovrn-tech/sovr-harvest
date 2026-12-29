@@ -149,7 +149,7 @@ type Snapshot struct {
 
 	Operator Account
 	// WithdrawAddress is the account that gets the rewards of the operator.
-	// It is nil if the caller did not ask for it, or if the query failed.
+	// It is nil if the query failed.
 	WithdrawAddress sdk.AccAddress
 	// WithdrawAddressErr is the error of the withdraw address query. Only a
 	// restake uses the withdraw address. Thus, this error does not stop the
@@ -194,11 +194,10 @@ func decAmount(coins sdk.DecCoins, denom string) (math.Int, error) {
 }
 
 // Snapshot queries the chain for valoper. If grantee is not nil, it also
-// gets that account and the authz grants that the operator gave to it. If
-// withdraw is true, it also gets the withdraw address of the operator. If
-// not, WithdrawAddress is nil. If that query fails, Snapshot puts the error
-// in WithdrawAddressErr and does not return it.
-func (c *Client) Snapshot(ctx context.Context, valoper sdk.ValAddress, denom string, grantee sdk.AccAddress, withdraw bool) (*Snapshot, error) {
+// gets that account and the authz grants that the operator gave to it. It also
+// gets the withdraw address of the operator. If that query fails, Snapshot
+// puts the error in WithdrawAddressErr and does not return it.
+func (c *Client) Snapshot(ctx context.Context, valoper sdk.ValAddress, denom string, grantee sdk.AccAddress) (*Snapshot, error) {
 	acc := sdk.AccAddress(valoper)
 	s := &Snapshot{}
 
@@ -230,9 +229,7 @@ func (c *Client) Snapshot(ctx context.Context, valoper sdk.ValAddress, denom str
 		return nil, fmt.Errorf("operator %w", err)
 	}
 	s.Operator = *op
-	if withdraw {
-		s.WithdrawAddress, s.WithdrawAddressErr = c.withdrawAddress(ctx, acc)
-	}
+	s.WithdrawAddress, s.WithdrawAddressErr = c.withdrawAddress(ctx, acc)
 	if grantee != nil {
 		if s.Grantee, err = c.account(ctx, grantee, denom); err != nil {
 			return nil, fmt.Errorf("grantee %w", err)

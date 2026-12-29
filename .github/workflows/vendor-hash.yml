@@ -37,8 +37,9 @@ jobs:
             echo "vendorHash is correct."
             exit 0
           fi
-          hash=$(sed -n 's/^ *vendorHash = "\(sha256-[^"]*\)";$/\1/p' nix/package.nix)
-          echo "hash=$hash" >> "$GITHUB_OUTPUT"
+          # The script reads the hash that the update script wrote. It stops
+          # with an error if the file does not have exactly one vendorHash line.
+          scripts/vendor-hash-read.sh
 
   push:
     name: Push vendorHash
@@ -50,15 +51,15 @@ jobs:
     # its access.
     permissions:
       contents: write
-      actions: write
     env:
       HASH: ${{ needs.compute.outputs.hash }}
       HEAD_REF: ${{ github.event.pull_request.head.ref }}
+      EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.event.pull_request.head.sha }}
-      # The last step uses the ci.yml of the branch. A branch from before the
+      # The dispatch job uses the ci.yml of the branch. A branch from before the
       # workflow_dispatch trigger cannot start CI. Stop before the push.
       - name: Check that the branch can start CI
         run: |
@@ -66,29 +67,32 @@ jobs:
             echo "::error::The branch is too old to start CI. Write the comment '@dependabot rebase' on the pull request."
             exit 1
           fi
-      # If the branch changed after the calculation, Git rejects the push.
-      # "[dependabot skip]" lets Dependabot rebase over this commit.
+      # The script rejects the push if the branch was deleted or moved after the
+      # calculation. "[dependabot skip]" lets Dependabot rebase over this
+      # commit.
       - name: Commit and push
         env:
           GIT_AUTHOR_NAME: github-actions[bot]
           GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
           GIT_COMMITTER_NAME: github-actions[bot]
           GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
-        run: |
-          if ! printf '%s\n' "$HASH" | grep -Eqx 'sha256-[A-Za-z0-9+/]{43}='; then
-            echo "::error::The calculated vendorHash is not a SHA-256 hash."
-            exit 1
-          fi
-          sed -i "s|vendorHash = \"sha256-[^\"]*\"|vendorHash = \"$HASH\"|" nix/package.nix
-          git commit \
-            -m "Update vendorHash for the new Go modules [dependabot skip]" \
-            -m "The Nix build failed because Dependabot changed the Go module set but not vendorHash." \
-            -m "Write the vendorHash that Nix calculated from go.mod and go.sum." \
-            -- nix/package.nix
-          git push origin "HEAD:refs/heads/$HEAD_REF"
+        run: scripts/vendor-hash-push.sh
+
+  # This job starts CI. It does not commit or push. Thus, a re-run of a failed
+  # dispatch does not push again.
+  dispatch:
+    name: Start CI
+    needs: push
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    env:
+      HEAD_REF: ${{ github.event.pull_request.head.ref }}
+    steps:
       # A push with GITHUB_TOKEN does not start CI. A manual run does start it,
       # and its result applies to the new commit.
       - name: Start CI
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$HEAD_REF"
+        run: scripts/vendor-hash-dispatch.sh

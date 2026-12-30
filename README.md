@@ -516,16 +516,17 @@ nix flake check        # Go tests, NixOS module check, and alert rule tests
 ### Go module updates
 
 A change to `go.mod` or `go.sum` also changes the `vendorHash` in
-`nix/package.nix`. Dependabot changes `go.mod` and `go.sum`, but it does not
-run Nix. Thus, run this script on the branch before the merge:
+`nix/package.nix`. For a Dependabot pull request, the workflow
+`.github/workflows/vendor-hash.yml` writes the correct `vendorHash` to the
+branch and starts CI again. The first CI run fails, because it uses the old
+hash. For your own change, run this script before the commit:
 
 ```sh
 scripts/update-vendor-hash.sh
 ```
 
-The script writes the correct `vendorHash`. Then run `nix flake check`
-again. Without this step, a Dependabot pull request fails the package check
-with a hash mismatch.
+Then run `nix flake check`. Without the correct `vendorHash`, the package
+check fails.
 
 To build the package with the Git revision as its version, run `nix build`.
 This build also runs the Go tests.

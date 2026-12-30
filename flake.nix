@@ -84,6 +84,20 @@
               promtool test rules alerts_test.yml
               touch $out
             '';
+        # Tests the scripts of the vendorHash workflow against a local remote.
+        vendor-hash =
+          nixpkgs.legacyPackages.${system}.runCommand "sovr-harvest-vendor-hash"
+            {
+              nativeBuildInputs = [
+                nixpkgs.legacyPackages.${system}.git
+                nixpkgs.legacyPackages.${system}.yq-go
+              ];
+            }
+            ''
+              cd ${./.}
+              bash scripts/test-vendor-hash.sh
+              touch $out
+            '';
       });
 
       devShells = forAllSystems (system: {

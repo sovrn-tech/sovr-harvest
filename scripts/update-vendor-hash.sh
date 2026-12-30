@@ -1,8 +1,8 @@
 #!/usr/bin/env sh
 # Update vendorHash in nix/package.nix after a change to go.mod or go.sum.
 #
-# Dependabot changes go.mod and go.sum, but it does not run Nix. Thus, run
-# this script on each Dependabot Go module pull request before you merge it.
+# Run this script when you change the Go module set. For a Dependabot pull
+# request, .github/workflows/vendor-hash.yml runs it.
 #
 # The script sets a false hash, asks Nix for the correct hash, and writes it
 # back. If Nix does not report a hash, the script restores the file.
